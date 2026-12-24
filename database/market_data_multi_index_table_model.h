@@ -156,6 +156,10 @@ public:
 
     void BuildAsyncRows(std::vector<AsyncTableWidget::Row>& out, const Query& query) const {
         out.clear();
+        // the composite-index walk below needs begin <= end
+        if (query.minTs && query.maxTs && *query.minTs > *query.maxTs) {
+            return;
+        }
         std::shared_lock lock(mutex_);
 
         std::size_t seen = 0;

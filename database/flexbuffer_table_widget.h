@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,7 +20,7 @@
 namespace db {
 
 /**
- * Single-producer, single-consumer mailbox for one immutable FlexBuffer frame.
+ * Multi-producer, single-consumer mailbox for one immutable FlexBuffer frame.
  * A producer publishes bytes; the UI owns and reads the active slot until the
  * next Sync() call. Frames are dropped when all fixed slots are occupied.
  */
@@ -43,6 +44,8 @@ public:
             m_missedCount.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+
+        std::lock_guard<std::mutex> producer(m_producerMutex); // the consumer never takes it
 
         Slot* target = nullptr;
         for (auto& slot : m_slots) {
@@ -94,19 +97,22 @@ public:
             m_activeIndex = newest;
 
             for (int i = 0; i < static_cast<int>(m_slots.size()); ++i) {
-                if (i != newest) {
-                    SlotState expected = SlotState::Ready;
-                    if (m_slots[i].state.compare_exchange_strong(expected, SlotState::Empty,
-                                                                  std::memory_order_acq_rel,
-                                                                  std::memory_order_relaxed)) {
-                        m_missedCount.fetch_add(1, std::memory_order_relaxed);
-                    }
+                // a frame published since the scan above is newer: keep it
+                if (i != newest && m_slots[i].state.load(std::memory_order_acquire) == SlotState::Ready &&
+                    m_slots[i].sequence < newestSequence) {
+                    m_slots[i].state.store(SlotState::Empty, std::memory_order_release);
+                    m_missedCount.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
 
         m_uiMissedCount = m_missedCount.load(std::memory_order_relaxed);
         return changed;
+    }
+
+    std::pair<const std::uint8_t*, std::size_t> ActiveFrame() const {
+        if (m_activeIndex < 0) return {nullptr, 0};
+        return {m_slots[m_activeIndex].data.data(), m_slots[m_activeIndex].size};
     }
 
     flexbuffers::Reference Root() const {
@@ -122,6 +128,7 @@ public:
 private:
     std::array<Slot, 3> m_slots{};
     int m_activeIndex = -1;
+    std::mutex m_producerMutex;
     std::uint64_t m_nextSequence = 0;
     std::atomic<std::size_t> m_missedCount{0};
     std::size_t m_uiMissedCount = 0;
@@ -173,9 +180,19 @@ public:
 
     void EnableFilter(bool enable = true) { m_filterEnabled = enable; }
     void EnableSelection(bool enable = true) { m_selectionEnabled = enable; }
+    const ImGuiSelectionBasicStorage& GetSelection() const { return m_selection; }
+    ImGuiSelectionBasicStorage& GetSelection() { return m_selection; }
 
     void Sync() {
         if (!m_mailbox.Sync()) {
+            return;
+        }
+        // payloads come off the network: nothing is read before it verifies (the
+        // reuse tracker keeps shared offsets from making that exponential)
+        const auto [data, size] = m_mailbox.ActiveFrame();
+        std::vector<std::uint8_t> reuse;
+        if (!flexbuffers::VerifyBuffer(data, size, &reuse)) {
+            ++m_invalidCount;
             return;
         }
         const auto root = m_mailbox.Root();
@@ -213,7 +230,7 @@ public:
     }
 
     std::size_t GetRowCount() const { return m_rows.size(); }
-    std::size_t MissedCount() const { return m_mailbox.MissedCount(); }
+    std::size_t MissedCount() const { return m_mailbox.MissedCount() + m_invalidCount; }
     const std::string& GetCell(std::size_t row, std::size_t column) const { return m_rows.at(row).columns.at(column); }
 
     void Render() {
@@ -234,9 +251,9 @@ public:
         }
 
         ImGui::Text("%zu rows", visible.size());
-        if (m_mailbox.MissedCount() > 0) {
+        if (MissedCount() > 0) {
             ImGui::SameLine();
-            ImGui::TextDisabled("(%zu binary frames dropped)", m_mailbox.MissedCount());
+            ImGui::TextDisabled("(%zu binary frames dropped)", MissedCount());
         }
 
         if (!ImGui::BeginTable(m_tableId.c_str(), static_cast<int>(m_columns.size()),
@@ -253,8 +270,14 @@ public:
         ImGui::TableHeadersRow();
         CaptureSortSpecs();
 
+        FrameView view{&m_rows, visible.data()};
         ImGuiMultiSelectIO* multiSelect = nullptr;
         if (m_selectionEnabled) {
+            m_selection.UserData = &view;
+            m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
+                const auto* v = static_cast<const FrameView*>(self->UserData);
+                return (*v->rows)[v->order[idx]].selectionId;
+            };
             multiSelect = ImGui::BeginMultiSelect(ImGuiMultiSelectFlags_ClearOnEscape |
                                                       ImGuiMultiSelectFlags_ClearOnClickVoid |
                                                       ImGuiMultiSelectFlags_BoxSelect1d,
@@ -265,6 +288,11 @@ public:
 
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(visible.size()));
+        // the shift-click anchor has to stay submitted when scrolled out of view
+        if (multiSelect && multiSelect->RangeSrcItem >= 0 &&
+            multiSelect->RangeSrcItem < static_cast<ImGuiSelectionUserData>(visible.size())) {
+            clipper.IncludeItemByIndex(static_cast<int>(multiSelect->RangeSrcItem));
+        }
         while (clipper.Step()) {
             for (int displayIndex = clipper.DisplayStart; displayIndex < clipper.DisplayEnd; ++displayIndex) {
                 const int rowIndex = visible[displayIndex];
@@ -273,7 +301,7 @@ public:
                 for (std::size_t columnIndex = 0; columnIndex < row.columns.size(); ++columnIndex) {
                     ImGui::TableSetColumnIndex(static_cast<int>(columnIndex));
                     if (m_selectionEnabled && columnIndex == 0) {
-                        ImGui::SetNextItemSelectionUserData(row.selectionId);
+                        ImGui::SetNextItemSelectionUserData(displayIndex);
                         const bool selected = m_selection.Contains(row.selectionId);
                         const std::string label = "##flexrow" + std::to_string(displayIndex);
                         ImGui::Selectable(label.c_str(), selected,
@@ -293,6 +321,12 @@ public:
     }
 
 private:
+    // display order of the current frame, for mapping ImGui item indices to row ids
+    struct FrameView {
+        const std::vector<Row>* rows = nullptr;
+        const int* order = nullptr;
+    };
+
     static std::string ScalarToString(const flexbuffers::Reference& value) {
         if (value.IsString()) return value.AsString().str();
         if (value.IsBool()) return value.AsBool() ? "Yes" : "No";
@@ -344,6 +378,7 @@ private:
     }
 
     Mailbox m_mailbox;
+    std::size_t m_invalidCount = 0; // frames that failed verification
     std::vector<Column> m_columns;
     std::vector<Row> m_rows;
     std::string m_tableId;

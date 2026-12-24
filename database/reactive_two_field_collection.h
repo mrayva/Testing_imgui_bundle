@@ -370,6 +370,11 @@ public:
     }
 
     // Acquire coarse-grained lock (owns the lock only if coarse locking active)
+    // holds writers off while a reader walks the elements and totals
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> read_lock() const {
+        return std::unique_lock<std::recursive_mutex>(state_mtx_);
+    }
+
     lock_type lock_public() {
         if constexpr (RequireCoarseLock) return lock_type(coarse_mtx_);
         return coarse_lock_enabled_ ? lock_type(coarse_mtx_) : lock_type(coarse_mtx_, std::defer_lock);
@@ -378,21 +383,25 @@ public:
     // push
     id_type push_back(const elem1_type &e1, const elem2_type &e2) {
         auto lk = maybe_lock();
+        auto state = read_lock();
         return push_one(e1, e2, typename ElemRecord::key_storage_t{});
     }
     id_type push_back(elem1_type &&e1, elem2_type &&e2) {
         auto lk = maybe_lock();
+        auto state = read_lock();
         return push_one(std::move(e1), std::move(e2), typename ElemRecord::key_storage_t{});
     }
     // push with key
     id_type push_back(const elem1_type &e1, const elem2_type &e2, typename ElemRecord::key_storage_t key) {
         auto lk = maybe_lock();
+        auto state = read_lock();
         return push_one(e1, e2, std::move(key));
     }
 
     // batch push
     void push_back(const std::vector<std::pair<elem1_type, elem2_type>> &vals, const std::vector<key_type> *keys = nullptr) {
         auto lk = maybe_lock();
+        auto state = read_lock();
         if (vals.empty()) return;
         reaction::batchExecute([this, &vals, keys]() {
             for (size_t i = 0; i < vals.size(); ++i) {
@@ -430,6 +439,11 @@ public:
         });
         if (!found) return;
 
+        // close the monitor before taking the state lock: close() locks reaction
+        // nodes, and an update holds those while it waits for that lock
+        monitors_.erase_if(id, [](auto &pair) { pair.second.close(); return true; });
+        auto state = read_lock();
+
         if constexpr (MaintainOrderedIndex) {
             // Phase 3: unique_lock for write operations
             std::unique_lock<std::shared_mutex> lock(ordered_mtx_);
@@ -447,9 +461,6 @@ public:
         if constexpr (!std::is_same_v<KeyT, std::monostate>) {
             key_index_.erase(key_to_erase);
         }
-
-        // Erase monitor: close action inside erase_if callback
-        monitors_.erase_if(id, [](auto &pair) { pair.second.close(); return true; });
 
         // Finally erase element
         elems_.erase(id);
@@ -512,6 +523,7 @@ public:
 
     // totals - optimized: when coarse lock not enabled, direct read (reaction::Var handles thread-safety)
     [[nodiscard]] total1_type total1() const {
+        auto state = read_lock();
         if constexpr (RequireCoarseLock) {
             std::lock_guard<std::mutex> g(coarse_mtx_);
             return total1_.get();
@@ -526,6 +538,7 @@ public:
         }
     }
     [[nodiscard]] total2_type total2() const {
+        auto state = read_lock();
         if constexpr (RequireCoarseLock) {
             std::lock_guard<std::mutex> g(coarse_mtx_);
             return total2_.get();
@@ -1009,6 +1022,7 @@ private:
                 std::optional<total1_type> old_ext1, new_ext1;
                 std::optional<total2_type> old_ext2, new_ext2;
                 bool found = false;
+                auto state = this->read_lock();
 
                 elems_.modify_if(id, [&](auto &pair) {
                     ElemRecord &r = pair.second;
@@ -1100,6 +1114,7 @@ private:
     std::mutex total2_mtx_;
     std::mutex combined_mtx_;
 
+    mutable std::recursive_mutex state_mtx_;
     mutable std::mutex coarse_mtx_;
     bool coarse_lock_enabled_;
 
