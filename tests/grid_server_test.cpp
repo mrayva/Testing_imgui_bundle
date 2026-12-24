@@ -157,6 +157,53 @@ int serverSide() {
     return 0;
 }
 
+int paging() {
+    Harness h(true);
+    h.grid.rowNumbers = true;
+    h.grid.SetPageSize(3);
+    CHECK(h.asked.size() == 1 && h.asked[0].page == 0 && h.asked[0].pageSize == 3);
+    h.grid.SetSource(std::make_shared<Source>(std::vector<int>{1, 2, 3}), h.asked[0].revision, 8);
+    h.frames(2);
+    CHECK(h.grid.View()->offset == 0);
+
+    h.grid.selection.SetItemSelected(2, true);
+    h.grid.GoToPage(1);
+    CHECK(h.asked.size() == 2 && h.asked[1].page == 1 && h.grid.Waiting());
+    CHECK(h.grid.View()->offset == 0); // the old rows keep their numbers until then
+    h.answer({4, 5, 6}, h.asked[1].revision); // no total: unknown from here
+    CHECK(h.grid.View()->offset == 3 && h.grid.selection.Size == 0);
+
+    // a refresh of the same page keeps the selection
+    h.grid.selection.SetItemSelected(5, true);
+    h.grid.SetSource(std::make_shared<Source>(std::vector<int>{4, 5, 6}));
+    h.frames(2);
+    CHECK(h.grid.selection.Size == 1 && h.grid.View()->offset == 3);
+
+    // past the end is the last page, once the total is known
+    h.grid.GoToPage(2);
+    h.grid.SetSource(std::make_shared<Source>(std::vector<int>{7, 8}), h.asked.back().revision, 8);
+    h.frames(2);
+    h.grid.GoToPage(99);
+    CHECK(h.grid.Page() == 2 && h.asked.size() == 3);
+
+    // a new page size stays with the rows now at the top
+    h.grid.SetPageSize(2);
+    CHECK(h.asked.back().page == 3 && h.asked.back().pageSize == 2);
+
+    // rows went away: ask for what is now the last page
+    h.answer({}, h.asked.back().revision);
+    h.grid.SetSource(std::make_shared<Source>(std::vector<int>{}), h.asked.back().revision, 3);
+    h.frames(2);
+    CHECK(h.asked.back().page == 1 && h.grid.Page() == 1);
+    h.answer({3}, h.asked.back().revision);
+
+    // sorting starts from the first page again
+    h.clickHeader();
+    CHECK(h.asked.back().sorts.size() == 1 && h.asked.back().page == 0 && h.grid.Page() == 0);
+    CHECK(h.errors.empty());
+    return 0;
+}
+
 int links() {
     for (bool cells : {true, false}) {
         Harness h(false, cells);
@@ -194,6 +241,7 @@ int main() {
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     int result = serverSide();
     if (result == 0) result = links();
+    if (result == 0) result = paging();
     ImGui::DestroyContext();
     return result;
 }

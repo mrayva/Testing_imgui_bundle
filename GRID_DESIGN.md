@@ -242,8 +242,18 @@ The hooks for database-aware extras, tried against in-memory data.
 
 The "Linked Tables" section of the demo shows both.
 
-Not done: paging (a server has to send all the rows it wants shown), and no real database
-behind the hooks.
+Not done: no real database behind the hooks.
+
+## Paging
+
+For grids with `hooks.query`, after DearSQL's table viewer: `SetPageSize()` adds `page` and
+`pageSize` to the query and replaces the row count with first, previous, next, last and a page
+size. The answer gives the total, `SetSource(source, revision, totalRows)`; without one, a full
+page means there may be another.
+
+Row numbers run on across pages. A new sort or filter goes back to the first page. A different
+page starts at the top with nothing selected, so nothing unseen can be deleted; a plain refresh
+of the same page keeps the selection. A page left past the end is swapped for the last one.
 
 ## Speed after phase 6
 

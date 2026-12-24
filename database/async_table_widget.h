@@ -425,6 +425,10 @@ public:
     // SetData(rows, query.revision) brings, as ordered there. set before use
     void SetQueryCallback(std::function<void(const GridQuery&)> query) { m_grid.hooks.query = std::move(query); }
     bool IsWaiting() const { return m_grid.Waiting(); }
+    // pages of rows from the query callback, which is asked for the first one at once
+    void SetPageSize(int size) { m_grid.SetPageSize(size); }
+    int Page() const { return m_grid.Page(); }
+    void GoToPage(int page) { m_grid.GoToPage(page); }
     void AddValueFilter(ValueFilter filter) { m_grid.AddValueFilter(std::move(filter)); }
     void ClearValueFilters() { m_grid.ClearValueFilters(); }
 
@@ -589,9 +593,9 @@ public:
     }
 
     // the answer to a query; dropped if the user has asked for something else since
-    void SetData(std::vector<Row>&& rows, std::uint64_t revision) {
+    void SetData(std::vector<Row>&& rows, std::uint64_t revision, std::int64_t totalRows = -1) {
         std::lock_guard<std::mutex> writer(m_writeMutex);
-        m_grid.SetSource(std::make_shared<const RowsSource>(*this, std::move(rows)), revision);
+        m_grid.SetSource(std::make_shared<const RowsSource>(*this, std::move(rows)), revision, totalRows);
     }
 
     /**
