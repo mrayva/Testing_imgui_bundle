@@ -119,6 +119,11 @@ static void run(const char* name, int rows, int cols, const std::function<Subjec
         const auto loadStart = Clock::now();
         Subject s = make();
         const double load = ms(loadStart);
+        auto wait = [&] {
+            while (s.busy && s.busy())
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+        };
+        wait();
         for (int i = 0; i < 5; ++i) // warm up: column widths settle, glyphs load
             frame(s.draw);
 
@@ -171,6 +176,7 @@ static void run(const char* name, int rows, int cols, const std::function<Subjec
                 s.apply();
             frame(s.draw);
             apply.push_back(ms(start));
+            wait();
         }
 
         // typing in the filter box: each keystroke, then frames with the text left in
@@ -304,6 +310,7 @@ static Subject reactive(const std::shared_ptr<FakeCollection>& c) {
     Subject s;
     s.draw = [w] { w->Render(); };
     s.produce = [w, c] { w->Refresh(*c); };
+    s.busy = [w] { return w->IsSorting(); };
     s.hasFilter = true;
     s.keep = w;
     return s;
@@ -339,6 +346,7 @@ static Subject flex(const std::shared_ptr<flexbuffers::Builder>& payload, int co
     s.draw = [w] { w->Render(); };
     s.produce = [w, payload] { w->Publish(*payload); };
     s.apply = [w] { w->Sync(); };
+    s.busy = [w] { return w->IsBusy(); };
     s.hasFilter = true;
     s.keep = w;
     return s;

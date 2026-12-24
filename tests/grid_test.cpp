@@ -1,10 +1,15 @@
 // filtering and sorting of large tables happen off the UI thread and land correctly;
 // columns out of view cost nothing
 #include "database/async_table_widget.h"
+#include "database/flexbuffer_table_widget.h"
+#include "database/reactive_list_widget.h"
 #include "imgui_internal.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -56,6 +61,146 @@ static std::set<int> drawn(Table& table) {
     frame(table);
     table.SetRowColorCallback(nullptr);
     return positions;
+}
+
+struct Collection {
+    using elem1_type = double;
+    using elem2_type = long;
+    using total1_type = long;
+    using total2_type = double;
+    using id_type = std::size_t;
+    struct Rec {
+        double lastElem1;
+        long lastElem2;
+    };
+    std::map<std::size_t, Rec> data;
+    std::size_t size() const { return data.size(); }
+    long total1() const { return 42; }
+    double total2() const { return 0; }
+    auto begin() const { return data.begin(); }
+    auto end() const { return data.end(); }
+};
+
+template <typename Widget>
+static void show(Widget& widget) {
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos({0, 0});
+    ImGui::SetNextWindowSize({1280, 800});
+    ImGui::Begin("w");
+    widget.Render();
+    ImGui::End();
+    ImGui::Render();
+}
+
+template <typename Widget>
+static void finish(Widget& widget) {
+    while (widget.IsBusy())
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+}
+
+static int flexAndReactive() {
+    ImGuiIO& io = ImGui::GetIO();
+
+    { // a large frame is decoded on a worker, and wide tables scroll sideways
+        auto table = std::make_unique<db::FlexbufferTableWidget<(8u << 20)>>();
+        for (int c = 0; c < 30; ++c)
+            table->AddColumn("c" + std::to_string(c), "c" + std::to_string(c), 120.0f);
+        flexbuffers::Builder b;
+        b.Map([&] {
+            b.Vector("rows", [&] {
+                for (int r = 0; r < 30000; ++r)
+                    b.Map([&] { b.Int("c0", r); });
+            });
+        });
+        b.Finish();
+        CHECK(b.GetSize() > table->kInlineDecodeBytes);
+        CHECK(table->Publish(b));
+        table->Sync();
+        finish(*table);
+        CHECK(table->GetRowCount() == 30000);
+        CHECK(table->GetCell(29999, 0) == "29999");
+
+        for (int i = 0; i < 4; ++i)
+            show(*table);
+        io.AddMousePosEvent(400, 300);
+        for (int i = 0; i < 100; ++i) {
+            io.AddMouseWheelEvent(-3.0f, 0);
+            show(*table);
+        }
+        float scrolled = 0;
+        for (ImGuiWindow* window : GImGui->Windows)
+            scrolled = std::max(scrolled, window->Scroll.x);
+        CHECK(scrolled > 1000);
+
+        // destroyed while the next frame is still being decoded
+        CHECK(table->Publish(b));
+        table->Sync();
+    }
+
+    { // only rows on screen are formatted, until a filter needs all of them
+        Collection collection;
+        for (std::size_t i = 1; i <= 100000; ++i)
+            collection.data[i] = {1.5, static_cast<long>(i)};
+        std::atomic<int> formatted{0};
+        db::ReactiveListWidget<Collection> list;
+        list.EnableFilter(true);
+        list.SetElem2Formatter([&formatted](long v) {
+            ++formatted;
+            return std::to_string(v);
+        });
+        list.Refresh(collection);
+        CHECK(formatted == 0);
+        show(list);
+        show(list);
+        CHECK(formatted > 0 && formatted < 200);
+        const int onScreen = formatted;
+        show(list);
+        CHECK(formatted == onScreen); // idle frames format nothing
+
+        // the totals row sits under the scrolling rows, inside the window
+        const ImGuiWindow* window = ImGui::FindWindowByName("w");
+        CHECK(window != nullptr);
+        CHECK(window->ScrollMax.y == 0.0f);
+
+        // and takes its own space, so what follows is not drawn over
+        ImVec2 footerMin, footerMax;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0, 0});
+        ImGui::SetNextWindowSize({1280, 800});
+        ImGui::Begin("w");
+        list.Render();
+        footerMin = ImGui::GetItemRectMin();
+        footerMax = ImGui::GetItemRectMax();
+        const float next = ImGui::GetCursorScreenPos().y;
+        ImGui::End();
+        ImGui::Render();
+        CHECK(footerMax.y - footerMin.y == ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2);
+        CHECK(next >= footerMax.y);
+        CHECK(footerMax.y <= 800.0f);
+
+        io.AddMousePosEvent(60, 35);
+        io.AddMouseButtonEvent(0, true);
+        show(list);
+        io.AddMouseButtonEvent(0, false);
+        show(list);
+        for (const char c : std::string("99999")) {
+            io.AddInputCharacter(c);
+            show(list);
+        }
+        while (list.IsSorting())
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        show(list);
+        CHECK(formatted >= 100000);
+        std::set<int> positions;
+        list.SetRowColorCallback([&](const auto& row, int position) {
+            if (row.elem2Str == "99999")
+                positions.insert(position);
+            return ImU32{0};
+        });
+        show(list);
+        CHECK(positions == std::set<int>{99998});
+    }
+    return 0;
 }
 
 static std::string copyAll(Table& table, int rows) {
@@ -196,7 +341,9 @@ int main() {
     io.DeltaTime = 1.0f / 60;
     io.IniFilename = nullptr;
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
-    const int result = run();
+    int result = run();
+    if (result == 0)
+        result = flexAndReactive();
     ImGui::DestroyContext();
     return result;
 }
