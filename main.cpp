@@ -476,7 +476,14 @@ void Gui() {
                 }
 
                 ImGui::Separator();
-                g_multiIndexTable->Render();
+                // the table, and beside it the selected value in full
+                if (ImGui::BeginChild("multiindex_table", ImVec2(-320.0f, 400.0f))) g_multiIndexTable->Render();
+                ImGui::EndChild();
+                ImGui::SameLine();
+                if (ImGui::BeginChild("multiindex_value", ImVec2(0.0f, 400.0f), ImGuiChildFlags_Borders)) {
+                    g_multiIndexTable->RenderInspector();
+                }
+                ImGui::EndChild();
             } else {
                 ImGui::TextColored(ImVec4(1, 0, 0, 1), "Multi-index table not initialized");
             }
@@ -946,6 +953,7 @@ int main(int, char**) {
     g_multiIndexTable->EnableCellSelection(true);
     g_multiIndexTable->ShowRowNumbers(true);
     g_multiIndexTable->Column(0).readOnly = true;
+    g_multiIndexTable->Column(2).boolean = true;
     g_multiIndexTable->Column(2).options = {"Yes", "No"};
     g_multiIndexTable->SetEditCallback([](const std::vector<db::CellEdit>& edits) -> std::string {
         std::string error;

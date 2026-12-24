@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -30,6 +31,7 @@ struct GridColumn {
     bool readOnly = false;
     bool nullable = false;                    // offers Set NULL
     bool date = false;                        // edited with a calendar, as YYYY-MM-DD
+    bool boolean = false;                     // a checkbox, for true/false, t/f, yes/no and 1/0
     std::vector<std::string> options = {};    // edited by picking one of these
     // what this column's values point at, for "Go to ..." (needs hooks.follow)
     std::string linkTo = {};
@@ -248,7 +250,38 @@ public:
         return m_values;
     }
 
+    // the whole value of the current cell, to read or edit, wherever the owner puts it.
+    // needs cellSelection. text being edited stays with its cell until applied or reverted.
+    // UI thread
+    void RenderInspector() {
+        ImGui::PushID(this);
+        Inspector();
+        ImGui::PopID();
+    }
+
     static constexpr std::size_t kConfirmAbove = 100; // cells changed at once without asking
+    // the true and false spellings a boolean column understands
+    static constexpr std::pair<std::string_view, std::string_view> kBooleans[] = {
+        {"true", "false"}, {"True", "False"}, {"TRUE", "FALSE"}, {"t", "f"},
+        {"1", "0"},        {"yes", "no"},     {"Yes", "No"},     {"YES", "NO"}};
+
+    static std::optional<bool> ReadBool(std::string_view value) {
+        for (const auto& [yes, no] : kBooleans) {
+            if (value == yes) return true;
+            if (value == no) return false;
+        }
+        return std::nullopt;
+    }
+
+    // the opposite, spelled the same way
+    static std::string OtherBool(std::string_view value) {
+        for (const auto& [yes, no] : kBooleans) {
+            if (value == yes) return std::string(no);
+            if (value == no) return std::string(yes);
+        }
+        return {};
+    }
+
     static constexpr std::size_t kCellBytes = 512;      // drawn in a cell
     static constexpr std::size_t kTooltipBytes = 4000;  // shown on hovering one
     static constexpr int kTooltipLines = 30;
@@ -548,7 +581,10 @@ private:
             } else if (source.IsNull(row, col)) {
                 ImGui::TextDisabled("NULL");
 
-            } else if (!hooks.drawCell || !hooks.drawCell(source, row, col)) {
+            } else if (hooks.drawCell && hooks.drawCell(source, row, col)) {
+            } else if (columns[col].boolean && ReadBool(source.Value(row, col, m_scratch))) {
+                BoolCell(source, row, col, textTop);
+            } else {
                 const std::string_view text = source.Text(row, col, m_scratch);
                 const std::string_view line = CellLine(text);
                 ImGui::TextUnformatted(line.data(), line.data() + line.size());
@@ -569,6 +605,34 @@ private:
 
         if (!selectionEnabled) {
             RowMenu(source, idx, row, position, -1);
+        }
+    }
+
+    // a checkbox no taller than the text, drawn and hit-tested by hand like the link arrow.
+    // it must be called for a value ReadBool() knows
+    void BoolCell(const GridSource& source, int row, int column, float textTop) {
+        const std::string_view value = source.Value(row, column, m_scratch);
+        const ImGuiTable* table = ImGui::GetCurrentTable();
+        const ImGuiTableColumn& bounds = table->Columns[column + m_offset];
+        const float side = ImGui::GetTextLineHeight();
+        const ImVec2 min(ImMax(bounds.WorkMinX, IM_TRUNC((bounds.WorkMinX + bounds.WorkMaxX - side) * 0.5f)), textTop);
+        const ImVec2 max(min.x + side, min.y + side);
+        const bool editable = CanEdit(column);
+        const bool hovered = editable && m_mouseOnTable && ImGui::IsMouseHoveringRect(min, max);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg));
+        draw->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_TextDisabled)); // or an empty one is invisible
+        if (*ReadBool(value)) {
+            const float pad = IM_TRUNC(side / 6.0f);
+            ImGui::RenderCheckMark(draw, ImVec2(min.x + pad, min.y + pad),
+                                   ImGui::GetColorU32(editable ? ImGuiCol_CheckMark : ImGuiCol_TextDisabled),
+                                   side - pad * 2);
+        }
+        ImGui::Dummy(ImVec2(side, side));
+        const ImGuiIO& io = ImGui::GetIO();
+        if (hovered && !m_editor.Active() && !io.KeyShift && !io.KeyCtrl && !io.KeySuper &&
+            ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            m_toggle = CellEdit{source.RowId(row), column, OtherBool(value), false};
         }
     }
 
@@ -717,6 +781,158 @@ private:
             if (ImGui::SmallButton(label.c_str())) RemoveValueFilter(filter.column);
         }
         ImGui::PopID();
+    }
+
+    // ---- inspector ----
+
+    struct Inspected {
+        std::shared_ptr<const GridView> view; // what was last read
+        std::uint64_t rowId = 0;
+        int column = -1;
+        int row = -1; // display index in view; -1: not shown
+        std::string original, current, buffer;
+        bool wasNull = false, isNull = false;
+        int version = 0; // of buffer, when replaced from outside: the field starts over
+
+        bool Dirty() const { return column >= 0 && (wasNull ? !buffer.empty() : buffer != original); }
+        bool Changed() const { return isNull != wasNull || (!isNull && current != original); }
+    };
+
+    // follows the cursor, and the data under it, reading only when one of them moved
+    void Inspect() {
+        const std::shared_ptr<const GridView> view = View();
+        Inspected& at = m_inspected;
+        const bool moved = !at.Dirty() && HasRange() && (m_cursor.id != at.rowId || m_cursor.column != at.column);
+        if (moved) {
+            at = {};
+            at.rowId = m_cursor.id;
+            at.column = m_cursor.column;
+        } else if (!at.Dirty() && !HasRange()) {
+            at = {};
+            return;
+        }
+        // typed back to what it was, while the data went elsewhere: nothing of the user's left
+        const auto reload = [&] {
+            if (at.buffer != at.current) ++at.version;
+            at.buffer = at.original = at.current;
+            at.wasNull = at.isNull;
+        };
+        if (!at.Dirty() && at.Changed()) reload();
+        if (at.column < 0 || (!moved && view == at.view)) return;
+
+        const auto holds = [&](int idx) {
+            return idx >= 0 && idx < view->size() && IdAt(*view, idx) == at.rowId;
+        };
+        int row = holds(moved ? m_cursor.row : at.row) ? (moved ? m_cursor.row : at.row) : -1;
+        for (int idx = 0; row < 0 && idx < view->size(); ++idx) {
+            if (holds(idx)) row = idx;
+        }
+        const bool dirty = at.Dirty();
+        at.view = view;
+        at.row = row;
+        if (row < 0) return;
+        const int source = view->Row(view->Position(row));
+        std::string scratch;
+        at.isNull = view->source->IsNull(source, at.column);
+        at.current = at.isNull ? std::string() : std::string(view->source->Value(source, at.column, scratch));
+        if (!dirty) {
+            reload();
+        } else if (!at.Changed()) {
+            at.original = at.current;
+            at.wasNull = at.isNull;
+        }
+    }
+
+    void Inspector() {
+        Inspect();
+        Inspected& at = m_inspected;
+        if (at.column < 0 || at.column >= static_cast<int>(columns.size())) {
+            ImGui::TextDisabled("Select a cell to see its value.");
+            return;
+        }
+        const GridColumn& column = columns[at.column];
+        ImGui::TextUnformatted(column.header.c_str());
+        if (at.row >= 0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(row %lld)", static_cast<long long>(at.view->offset + at.row + 1));
+        }
+        ImGui::Separator();
+        if (at.row < 0) {
+            ImGui::TextDisabled("This row is no longer shown.");
+            if (at.Dirty()) {
+                ImGui::TextWrapped("You had typed: %s", at.buffer.c_str());
+                if (ImGui::Button("Discard")) at = {};
+            }
+            return;
+        }
+
+        const bool editable = CanEdit(at.column);
+        // a choice is made at once; there is nothing to apply
+        const auto choose = [&](const std::string& value) { Request({{at.rowId, at.column, value, false}}); };
+        const std::optional<bool> boolean = column.boolean && !at.isNull ? ReadBool(at.current) : std::nullopt;
+        if (boolean) {
+            bool checked = *boolean;
+            ImGui::BeginDisabled(!editable);
+            if (ImGui::Checkbox(at.current.c_str(), &checked)) choose(OtherBool(at.current));
+            ImGui::EndDisabled();
+        } else if (column.boolean || !column.options.empty()) {
+            std::vector<std::string> options = column.options;
+            if (options.empty()) options = {"true", "false"};
+            ImGui::BeginDisabled(!editable);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::BeginCombo("##choice", at.isNull ? "NULL" : at.current.c_str())) {
+                for (const std::string& option : options) {
+                    if (ImGui::Selectable(option.c_str(), !at.isNull && option == at.current)) choose(option);
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+        } else {
+            if (at.isNull) ImGui::TextDisabled("NULL");
+            const float buttons = ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() +
+                                  (at.Dirty() && at.Changed() ? ImGui::GetTextLineHeightWithSpacing() * 2 : 0.0f);
+            const float height = std::max(ImGui::GetContentRegionAvail().y - buttons,
+                                          ImGui::GetTextLineHeight() * 4);
+            // one field per cell, or it would carry its undo history to the next
+            ImGui::PushID(at.column);
+            ImGui::PushID(static_cast<int>(at.rowId));
+            ImGui::PushID(at.version);
+            ImGui::InputTextMultiline("##value", &at.buffer, ImVec2(-FLT_MIN, height),
+                                      editable ? 0 : ImGuiInputTextFlags_ReadOnly);
+            const bool entered = ImGui::IsItemFocused() && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Enter);
+            ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
+            if (!editable) return;
+            if (at.Dirty()) {
+                if (at.Changed()) {
+                    const std::string_view theirs = CellLine(at.current);
+                    ImGui::TextWrapped("Changed while you were editing. Now: %s",
+                                       at.isNull ? "NULL" : std::string(theirs).c_str());
+                }
+                const bool apply = ImGui::Button(at.Changed() ? "Overwrite" : "Apply") || entered;
+                ImGui::SameLine();
+                if (ImGui::Button("Revert")) {
+                    at.buffer = at.original = at.current;
+                    at.wasNull = at.isNull;
+                    ++at.version;
+                } else if (apply && hooks.edit) {
+                    Request({{at.rowId, at.column, at.buffer, false}});
+                    if (m_notice.empty()) { // refused text stays, to be corrected
+                        at.original = at.current = at.buffer;
+                        at.wasNull = at.isNull = false;
+                    }
+                }
+                // below the field: nothing above it may move while it is being used
+                if (HasRange() && (m_cursor.id != at.rowId || m_cursor.column != at.column)) {
+                    ImGui::TextDisabled("Apply or revert to see the selected cell.");
+                }
+                return;
+            }
+        }
+        if (editable && column.nullable && !at.isNull && ImGui::Button("Set NULL")) {
+            Request({{at.rowId, at.column, {}, true}});
+        }
     }
 
     // ---- row selection ----
@@ -871,7 +1087,8 @@ private:
 
         if (m_editor.Active() && idx == m_editRow && column == m_editor.Column()) {
             m_cellClicked = m_cellClicked || under; // the editor has the mouse here
-        } else if (under && CanEdit(column) && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        } else if (under && CanEdit(column) && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                   !(columns[column].boolean && !view.source->IsNull(row, column))) {
             MoveTo(view, idx, column, false);
             m_startEdit = true;
             m_cellClicked = true;
@@ -1024,6 +1241,11 @@ private:
             m_nullRequested = false;
             if (HasRange()) Request(SelectedEdits(view, true));
         }
+        if (m_toggle) {
+            const CellEdit edit = std::move(*m_toggle);
+            m_toggle.reset();
+            Request({edit});
+        }
         if (m_removeRequested) {
             m_removeRequested = false;
             for (int position = 0; position < view.rows(); ++position) {
@@ -1152,10 +1374,18 @@ private:
         std::string scratch;
         const bool null = view.source->IsNull(row, m_cursor.column);
         const std::string_view value = null ? std::string_view() : view.source->Value(row, m_cursor.column, scratch);
-        const CellEditor::Kind kind = !column.options.empty() ? CellEditor::Kind::Options
-                                      : column.date           ? CellEditor::Kind::Date
-                                                              : CellEditor::Kind::Text;
-        m_editor.Start(view.source->RowId(row), m_cursor.column, kind, value, null, typed, &column.options,
+        std::vector<std::string> options = column.options;
+        if (column.boolean) {
+            if (!null && ReadBool(value)) { // nothing to type: the other one
+                m_toggle = CellEdit{view.source->RowId(row), m_cursor.column, OtherBool(value), false};
+                return;
+            }
+            if (options.empty()) options = {"true", "false"};
+        }
+        const CellEditor::Kind kind = !options.empty() ? CellEditor::Kind::Options
+                                      : column.date    ? CellEditor::Kind::Date
+                                                       : CellEditor::Kind::Text;
+        m_editor.Start(view.source->RowId(row), m_cursor.column, kind, value, null, typed, &options,
                        column.nullable);
         m_editRow = m_cursor.row;
         m_anchor = m_cursor;
@@ -1168,7 +1398,8 @@ private:
         if (!HasRange()) return;
         const ImGuiIO& io = ImGui::GetIO();
         if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
-            ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
+            ImGui::IsKeyPressed(ImGuiKey_F2, false) ||
+            (columns[m_cursor.column].boolean && ImGui::IsKeyPressed(ImGuiKey_Space, false))) {
             StartEdit(view, nullptr);
         } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
             Request(SelectedEdits(view, false));
@@ -1184,7 +1415,7 @@ private:
                 typed += utf8;
             }
             if (!typed.empty() && CanEdit(m_cursor.column) && columns[m_cursor.column].options.empty() &&
-                !columns[m_cursor.column].date) {
+                !columns[m_cursor.column].date && !columns[m_cursor.column].boolean) {
                 StartEdit(view, &typed);
             }
         }
@@ -1201,6 +1432,7 @@ private:
             for (int slot = std::min(a, b); slot <= std::max(a, b); ++slot) {
                 const int column = m_shownColumns[slot];
                 if (!CanEdit(column) || (null && !columns[column].nullable)) continue;
+                if (!null && columns[column].boolean) continue; // there is no empty boolean
                 const bool isNull = view.source->IsNull(row, column);
                 if (isNull || (!null && view.source->Value(row, column, scratch).empty())) continue;
                 edits.push_back({view.source->RowId(row), column, {}, null});
@@ -1648,6 +1880,8 @@ private:
     int m_editEndedFrame = -1;
     bool m_startEdit = false, m_nullRequested = false, m_removeRequested = false;
     bool m_conflictOpen = false;
+    Inspected m_inspected;
+    std::optional<CellEdit> m_toggle; // a checkbox clicked this frame
     std::vector<CellEdit> m_pendingEdits;
     std::vector<std::uint64_t> m_pendingRemoval;
     std::string m_notice; // why the last change did not happen

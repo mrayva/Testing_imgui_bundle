@@ -435,6 +435,159 @@ static int longValues() {
     return 0;
 }
 
+// boolean columns are checkboxes; the inspector shows and edits the current cell
+struct Editable {
+    Table table;
+    std::vector<std::string> flags{"true", "0", "No", ""}, names{"ann", "bob", "cy", "di"};
+    std::vector<db::CellEdit> edits;
+    ImVec2 flag[4], name[4], inspector;
+
+    Editable() {
+        table.AddColumn("flag", 100.0f, ImGuiTableColumnFlags_WidthFixed);
+        table.AddColumn("name", 100.0f, ImGuiTableColumnFlags_WidthFixed);
+        table.Column(0).boolean = true;
+        table.EnableCellSelection(true);
+        table.SetEditCallback([this](const std::vector<db::CellEdit>& changes) -> std::string {
+            for (const db::CellEdit& edit : changes) {
+                edits.push_back(edit);
+                (edit.column == 0 ? flags : names)[edit.rowId - 1] = edit.value;
+            }
+            publish();
+            return {};
+        });
+        for (int column = 0; column < 2; ++column) {
+            table.SetColumnCellRenderer(column, [this](const Table::Row& row, int col) {
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                (col == 0 ? flag : name)[row.selectionId - 1] = {p.x, p.y + 5};
+                return false;
+            });
+        }
+        publish();
+        frames(3);
+    }
+    void publish() {
+        std::vector<Table::Row> rows;
+        for (int i = 0; i < 4; ++i) {
+            Table::Row row{{flags[i], names[i]}};
+            row.selectionId = i + 1;
+            if (i == 3 && flags[i].empty()) row.SetNull(0);
+            rows.push_back(std::move(row));
+        }
+        table.SetData(std::move(rows));
+    }
+    void frames(int count) {
+        for (int i = 0; i < count; ++i) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos({0, 0});
+            ImGui::SetNextWindowSize({800, 600});
+            ImGui::Begin("editable");
+            if (ImGui::BeginChild("t", ImVec2(0, 200))) table.Render();
+            ImGui::EndChild();
+            inspector = ImGui::GetCursorScreenPos();
+            table.RenderInspector();
+            ImGui::End();
+            ImGui::Render();
+        }
+    }
+    void click(ImVec2 p) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.DeltaTime = 1.0f;
+        io.AddMousePosEvent(p.x, p.y);
+        frames(1);
+        io.AddMouseButtonEvent(0, true);
+        frames(1);
+        io.AddMouseButtonEvent(0, false);
+        frames(3);
+        io.DeltaTime = 1.0f / 60;
+    }
+    void key(ImGuiKey k) {
+        ImGui::GetIO().AddKeyEvent(k, true);
+        frames(1);
+        ImGui::GetIO().AddKeyEvent(k, false);
+        frames(3);
+    }
+    void type(const char* text) {
+        for (const char* c = text; *c; ++c) {
+            ImGui::GetIO().AddInputCharacter(*c);
+            frames(1);
+        }
+        frames(2);
+    }
+    // the checkbox sits in the middle of its column
+    ImVec2 box(int row) { return {flag[row].x + 50.0f, flag[row].y}; }
+    // the inspector's text field, under its title; past the end of a short value
+    ImVec2 field() { return {inspector.x + 300.0f, inspector.y + 35.0f}; }
+};
+
+static int booleansAndInspector() {
+    using db::Grid;
+    CHECK(Grid::ReadBool("t") == true && Grid::ReadBool("No") == false && !Grid::ReadBool("maybe"));
+    CHECK(Grid::OtherBool("1") == "0" && Grid::OtherBool("FALSE") == "TRUE" && Grid::OtherBool("x").empty());
+
+    Editable e;
+    e.click(e.box(0)); // on the box: toggles, in the same spelling
+    CHECK(e.edits.size() == 1 && e.flags[0] == "false");
+    e.click({e.flag[1].x + 4.0f, e.flag[1].y}); // beside it: only selects
+    CHECK(e.edits.size() == 1);
+    e.key(ImGuiKey_Space);
+    CHECK(e.edits.size() == 2 && e.flags[1] == "1");
+    e.key(ImGuiKey_Enter);
+    CHECK(e.edits.size() == 3 && e.flags[1] == "0");
+    e.type("x"); // nothing to type into
+    CHECK(e.edits.size() == 3);
+    e.key(ImGuiKey_Delete); // there is no empty boolean
+    CHECK(e.edits.size() == 3);
+
+    // the inspector edits the whole value of the current cell
+    e.click(e.name[0]);
+    e.click(e.field());
+    e.type("e");
+    CHECK(e.edits.size() == 3); // not until applied
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+    e.frames(1);
+    e.key(ImGuiKey_Enter);
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+    e.frames(2);
+    CHECK(e.edits.size() == 4 && e.names[0] == "anne");
+
+    // typed text stays with its cell when another is selected
+    e.click(e.name[1]);
+    e.click(e.field());
+    e.type("by");
+    e.click(e.name[2]);
+    e.click(e.field()); // still bob's field
+    e.type("!");
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+    e.frames(1);
+    e.key(ImGuiKey_Enter);
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+    e.frames(2);
+    CHECK(e.edits.size() == 5 && e.edits.back().rowId == 2 && e.names[1] == "bobby!" && e.names[2] == "cy");
+
+    // untouched, it follows the data
+    e.click(e.name[2]);
+    e.click(e.field());
+    e.names[2] = "new";
+    e.publish();
+    e.frames(3);
+    e.click(e.field());
+    e.type("er");
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+    e.frames(1);
+    e.key(ImGuiKey_Enter);
+    ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+    e.frames(2);
+    CHECK(e.names[2] == "newer");
+
+    // a read-only column does not toggle
+    e.table.Column(0).readOnly = true;
+    const std::size_t before = e.edits.size();
+    e.click(e.box(2));
+    e.key(ImGuiKey_Space);
+    CHECK(e.edits.size() == before);
+    return 0;
+}
+
 int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -449,6 +602,8 @@ int main() {
         result = missingValues();
     if (result == 0)
         result = longValues();
+    if (result == 0)
+        result = booleansAndInspector();
     ImGui::DestroyContext();
     return result;
 }
