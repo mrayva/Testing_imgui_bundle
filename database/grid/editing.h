@@ -142,7 +142,7 @@ private:
     }
 
     Outcome DrawBox() {
-        const std::string_view first = std::string_view(m_buffer).substr(0, m_buffer.find('\n'));
+        const std::string_view first = std::string_view(m_buffer).substr(0, m_buffer.find('\n')).substr(0, 512);
         ImGui::TextUnformatted(first.data(), first.data() + first.size());
         const ImVec2 below(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
         if (!m_started) ImGui::OpenPopup("##cellbox");
