@@ -9,6 +9,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include "imgui.h"
@@ -37,16 +38,16 @@ concept ReactiveCollection = requires(const C& c) {
 };
 
 /**
- * @brief Reactive list widget for ImGui — typed, double-buffered, zero-lock rendering
+ * @brief Reactive list widget for ImGui — typed, snapshot rendering
  *
  * Displays a ReactiveTwoFieldCollection as a 3-column table (ID, Elem1, Elem2)
  * with a totals footer row. Uses compile-time typed columns instead of type-erased
- * std::any, paired with double-buffered snapshots for lock-free rendering.
+ * std::any, paired with immutable snapshots that Render() reads.
  *
  * @tparam CollectionT A type satisfying the ReactiveCollection concept
  *
  * Features:
- * - Zero locks on render path (atomic buffer swap)
+ * - Render holds a lock only long enough to take the current snapshot
  * - Compile-time typed sorting (no std::any)
  * - Multi-column sort with tristate (Shift+click)
  * - ImGuiListClipper for virtualized large lists
@@ -159,8 +160,8 @@ public:
     void ClearSelection() { m_selection.Clear(); }
 
     std::vector<int> GetSelectedIndices() const {
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        const auto& rows = m_rowBuffers[frontIdx];
+        const auto snapshot = CurrentSnapshot();
+        const auto& rows = snapshot->rows;
 
         std::vector<int> result;
         void* it = nullptr;
@@ -180,19 +181,26 @@ public:
     // ---- Data flow ----
 
     /**
-     * @brief Snapshot the collection into the back buffer, then swap.
+     * @brief Snapshot the collection and publish it.
      * Call from a background thread or before Render().
      */
     void Refresh(const CollectionT& collection) {
-        int currentFront = m_frontIndex.load(std::memory_order_relaxed);
-        int backIdx = 1 - currentFront;
+        std::lock_guard<std::mutex> writer(m_writeMutex);
+        auto next = std::make_shared<Snapshot>();
+        auto& backRows   = next->rows;
+        auto& backTotals = next->totals;
 
-        auto& backRows   = m_rowBuffers[backIdx];
-        auto& backTotals = m_totalsBuffers[backIdx];
+        {
+        // writers of a collection that offers a read lock wait until the copy is done
+        [[maybe_unused]] auto guard = [&] {
+            if constexpr (requires { collection.read_lock(); }) {
+                return collection.read_lock();
+            } else {
+                return 0;
+            }
+        }();
 
-        backRows.clear();
-
-        // Iterate collection — phmap parallel_node_hash_map iterators are safe during concurrent inserts
+        // Iterate collection
         for (auto it = collection.begin(); it != collection.end(); ++it) {
             SnapshotRow row;
             row.id    = it->first;
@@ -210,22 +218,24 @@ public:
         backTotals.total1Str = FormatTotal1(backTotals.total1);
         backTotals.total2Str = FormatTotal2(backTotals.total2);
         backTotals.count     = collection.size();
+        }
 
         // Apply sorting
         ApplySort(backRows);
 
-        // Atomic swap
-        m_frontIndex.store(backIdx, std::memory_order_release);
+        std::shared_ptr<const Snapshot> published = std::move(next);
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        m_snapshot.swap(published);
     }
 
     /**
      * @brief Render the table. Call every frame from the GUI thread.
-     * Lock-free — reads only the front buffer.
+     * Draws the snapshot current when the frame starts.
      */
     void Render() {
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        const auto& rows   = m_rowBuffers[frontIdx];
-        const auto& totals = m_totalsBuffers[frontIdx];
+        const auto snapshot = CurrentSnapshot();
+        const auto& rows   = snapshot->rows;
+        const auto& totals = snapshot->totals;
 
         // Filter bar
         if (m_filterEnabled) {
@@ -288,12 +298,19 @@ public:
             }
         }
 
+        FrameView view{&rows, filtered.data()};
+
         // Begin multi-select
         ImGuiMultiSelectIO* msIO = nullptr;
         if (m_selectionEnabled) {
             ImGuiMultiSelectFlags msFlags = ImGuiMultiSelectFlags_ClearOnEscape |
                                             ImGuiMultiSelectFlags_ClearOnClickVoid |
                                             ImGuiMultiSelectFlags_BoxSelect1d;
+            m_selection.UserData = &view;
+            m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
+                const auto* v = static_cast<const FrameView*>(self->UserData);
+                return static_cast<ImGuiID>((*v->rows)[v->order[idx]].id);
+            };
             msIO = ImGui::BeginMultiSelect(msFlags, m_selection.Size, (int)filtered.size());
             m_selection.ApplyRequests(msIO);
         }
@@ -301,6 +318,10 @@ public:
         // Clipper for virtualized rows
         ImGuiListClipper clipper;
         clipper.Begin((int)filtered.size());
+        // the shift-click anchor has to stay submitted when scrolled out of view
+        if (msIO && msIO->RangeSrcItem >= 0 && msIO->RangeSrcItem < (ImGuiSelectionUserData)filtered.size()) {
+            clipper.IncludeItemByIndex((int)msIO->RangeSrcItem);
+        }
 
         if (m_scrollToRow >= 0 && m_scrollToRow < (int)filtered.size()) {
             clipper.IncludeItemsByIndex(m_scrollToRow, m_scrollToRow + 1);
@@ -331,7 +352,7 @@ public:
                 }
                 if (m_selectionEnabled) {
                     ImGuiID selectionId = static_cast<ImGuiID>(row.id);
-                    ImGui::SetNextItemSelectionUserData(selectionId);
+                    ImGui::SetNextItemSelectionUserData(idx);
                     bool selected = m_selection.Contains(selectionId);
                     char label[64];
                     snprintf(label, sizeof(label), "##row%d", idx);
@@ -408,8 +429,8 @@ public:
     void CopySelectionToClipboard() const {
         if (!m_selectionEnabled || m_selection.Size == 0) return;
 
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        const auto& rows = m_rowBuffers[frontIdx];
+        const auto snapshot = CurrentSnapshot();
+        const auto& rows = snapshot->rows;
 
         std::string text;
         text += m_headers[0] + '\t' + m_headers[1] + '\t' + m_headers[2] + '\n';
@@ -429,10 +450,7 @@ public:
         ImGui::SetClipboardText(text.c_str());
     }
 
-    size_t GetRowCount() const {
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        return m_rowBuffers[frontIdx].size();
-    }
+    size_t GetRowCount() const { return CurrentSnapshot()->rows.size(); }
 
 private:
     // ---- Formatting helpers ----
@@ -520,10 +538,25 @@ private:
 
     // ---- Members ----
 
-    // Double buffers
-    std::vector<SnapshotRow> m_rowBuffers[2];
-    SnapshotTotals           m_totalsBuffers[2];
-    std::atomic<int>         m_frontIndex{0};
+    // published snapshots are immutable: Render() holds its own reference
+    struct Snapshot {
+        std::vector<SnapshotRow> rows;
+        SnapshotTotals totals;
+    };
+    mutable std::mutex m_snapshotMutex;
+    std::shared_ptr<const Snapshot> m_snapshot = std::make_shared<const Snapshot>();
+    std::mutex m_writeMutex;
+
+    std::shared_ptr<const Snapshot> CurrentSnapshot() const {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        return m_snapshot;
+    }
+
+    // display order of the current frame, for mapping ImGui item indices to row ids
+    struct FrameView {
+        const std::vector<SnapshotRow>* rows = nullptr;
+        const int* order = nullptr;
+    };
 
     // Table config
     std::string    m_tableId;

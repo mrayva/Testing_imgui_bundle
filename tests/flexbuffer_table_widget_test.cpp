@@ -35,5 +35,27 @@ int main() {
     if (widget.Publish(oversized.data(), oversized.size())) return 4;
     widget.Sync();
     if (widget.MissedCount() == 0) return 5;
+
+    const std::uint8_t junk[] = {0xff, 0xff, 0xff, 0xff, 0x24, 0x01};
+    const std::size_t dropped = widget.MissedCount();
+    if (!widget.Publish(junk, sizeof(junk))) return 6;
+    widget.Sync();
+    if (widget.GetRowCount() != 2 || widget.MissedCount() != dropped + 1) return 7;
+
+    // random and damaged bytes must never reach the reader unverified
+    std::uint32_t seed = 1;
+    const auto next = [&seed] { return static_cast<std::uint8_t>((seed = seed * 1103515245u + 12345u) >> 16); };
+    const auto& good = builder.GetBuffer();
+    for (int i = 0; i < 20000; ++i) {
+        std::vector<std::uint8_t> bytes = good;
+        if (i % 2) {
+            for (int k = 0; k < 4; ++k) bytes[(next() << 8 | next()) % bytes.size()] = next();
+        } else {
+            bytes.resize(1 + next() % 64);
+            for (auto& b : bytes) b = next();
+        }
+        widget.Publish(bytes.data(), bytes.size());
+        widget.Sync();
+    }
     return 0;
 }

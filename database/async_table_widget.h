@@ -17,7 +17,7 @@
 namespace db {
 
 /**
- * @brief Async table widget for ImGui with zero-lock rendering
+ * @brief Async table widget for ImGui with background refresh
  *
  * Uses TYPE ERASURE pattern with double-buffering to display database
  * query results that can be updated in background threads without blocking the UI.
@@ -25,7 +25,7 @@ namespace db {
  * MANDATORY: All rows MUST have typed data in userData for sorting to work.
  *
  * Features:
- * - Zero locks on render path (atomic swap only)
+ * - Render holds a lock only long enough to take the current snapshot
  * - Type-safe sorting via typedExtractor (no FooRow structs needed!)
  * - Multi-column sort (Shift+click headers)
  * - ImGuiListClipper for efficient large lists
@@ -178,9 +178,29 @@ public:
     };
 
 private:
-    // Double buffer for rows
-    std::vector<Row> m_buffers[2];
-    std::atomic<int> m_frontIndex{0};
+    // published rows are immutable: Render() holds its own reference, so any
+    // number of refreshes can happen while a frame is being drawn
+    using RowsPtr = std::shared_ptr<const std::vector<Row>>;
+    mutable std::mutex m_snapshotMutex;
+    RowsPtr m_snapshot = std::make_shared<const std::vector<Row>>();
+    std::mutex m_writeMutex; // one writer at a time, so an older result cannot land last
+
+    // display order of the current frame, for mapping ImGui item indices to row ids
+    struct FrameView {
+        const std::vector<Row>* rows = nullptr;
+        const int* order = nullptr;
+    };
+
+    RowsPtr Snapshot() const {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        return m_snapshot;
+    }
+
+    void Publish(std::vector<Row>&& rows) {
+        RowsPtr next = std::make_shared<const std::vector<Row>>(std::move(rows));
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        m_snapshot.swap(next);
+    }
 
     // Column definitions
     std::vector<ColumnConfig> m_columns;
@@ -355,8 +375,8 @@ public:
      * @brief Get selected row indices from current front buffer
      */
     std::vector<int> GetSelectedIndices() const {
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        const auto& rows = m_buffers[frontIdx];
+        const RowsPtr snapshot = Snapshot();
+        const auto& rows = *snapshot;
         std::vector<int> result;
         void* it = nullptr;
         ImGuiID id;
@@ -376,13 +396,12 @@ public:
     /**
      * @brief Render the table (call every frame from GUI thread)
      *
-     * This is LOCK-FREE - only reads the front buffer via atomic load.
-     * Never blocks, even if background refresh is running.
+     * Draws the snapshot current when the frame starts.
+     * Does not wait for a running refresh.
      */
     void Render() {
-        // Atomic read (acquire semantics)
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        const std::vector<Row>& rows = m_buffers[frontIdx];
+        const RowsPtr snapshot = Snapshot();
+        const std::vector<Row>& rows = *snapshot;
 
         // Optional filter bar
         if (m_filterEnabled) {
@@ -448,12 +467,20 @@ public:
                 }
             }
 
+            FrameView view{&rows, filteredIndices.data()};
+
             // Begin multi-select if enabled
             ImGuiMultiSelectIO* msIO = nullptr;
             if (m_selectionEnabled) {
                 ImGuiMultiSelectFlags msFlags = ImGuiMultiSelectFlags_ClearOnEscape |
                                                 ImGuiMultiSelectFlags_ClearOnClickVoid |
                                                 ImGuiMultiSelectFlags_BoxSelect1d;
+                m_selection.UserData = &view;
+                m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
+                    const auto* v = static_cast<const FrameView*>(self->UserData);
+                    const int row = v->order[idx];
+                    return SelectionIdForRow((*v->rows)[row], static_cast<size_t>(row));
+                };
                 msIO = ImGui::BeginMultiSelect(msFlags, m_selection.Size, (int)filteredIndices.size());
                 m_selection.ApplyRequests(msIO);
             }
@@ -461,6 +488,10 @@ public:
             // Use ImGuiListClipper with correct filtered count
             ImGuiListClipper clipper;
             clipper.Begin(filteredIndices.size());
+            // the shift-click anchor has to stay submitted when scrolled out of view
+            if (msIO && msIO->RangeSrcItem >= 0 && msIO->RangeSrcItem < (ImGuiSelectionUserData)filteredIndices.size()) {
+                clipper.IncludeItemByIndex((int)msIO->RangeSrcItem);
+            }
 
             // Handle scroll-to-row request
             if (m_scrollToRow >= 0 && m_scrollToRow < (int)filteredIndices.size()) {
@@ -499,7 +530,7 @@ public:
                         // Selection: render selectable in first column
                         if (m_selectionEnabled && col == 0) {
                             const ImGuiID selectionId = SelectionIdForRow(rowData, static_cast<size_t>(dataIdx));
-                            ImGui::SetNextItemSelectionUserData(selectionId);
+                            ImGui::SetNextItemSelectionUserData(idx);
                             bool isSelected = m_selection.Contains(selectionId);
 
                             // Selectable spanning all columns for row selection
@@ -581,13 +612,12 @@ public:
     /**
      * @brief Refresh data in background (safe to call from any thread)
      *
-     * This writes to the BACK buffer and atomically swaps when done.
+     * Builds a new row set and publishes it when done.
      * The GUI thread never sees partial updates.
      *
-     * Important: Only ONE thread should call this at a time, OR
-     * you need external synchronization between multiple writers.
+     * Concurrent callers are serialised.
      *
-     * Sorting is applied here (not in Render) to maintain zero-lock rendering.
+     * Sorting is applied here (not in Render) to keep Render cheap.
      */
     void Refresh() {
         try {
@@ -605,16 +635,9 @@ private:
             return; // No refresh callback set
         }
 
-        // Determine back buffer index (relaxed is fine - we're the only writer)
-        int currentFront = m_frontIndex.load(std::memory_order_relaxed);
-        int backIdx = 1 - currentFront;
-
-        // Clear and populate back buffer
-        std::vector<Row>& backBuffer = m_buffers[backIdx];
-        backBuffer.clear();
-
-        // Execute refresh callback (this is where the DB query happens)
-        m_refreshCallback(backBuffer);
+        std::lock_guard<std::mutex> writer(m_writeMutex);
+        std::vector<Row> rows;
+        m_refreshCallback(rows); // the DB query happens here
 
         // Apply multi-column sorting if requested
         int specCount = 0;
@@ -642,7 +665,7 @@ private:
             }
 
             if (canSort) {
-                std::stable_sort(backBuffer.begin(), backBuffer.end(),
+                std::stable_sort(rows.begin(), rows.end(),
                                  [this, &specs, specCount](const Row& a, const Row& b) {
                     for (int s = 0; s < specCount; s++) {
                         int colIdx = specs[s].columnIndex;
@@ -661,8 +684,7 @@ private:
             m_sortSpecsDirty.store(false, std::memory_order_relaxed);
         }
 
-        // Atomic swap (release semantics - ensures all writes are visible)
-        m_frontIndex.store(backIdx, std::memory_order_release);
+        Publish(std::move(rows));
     }
 
     void ReportRefreshError(const std::string& message) noexcept {
@@ -682,28 +704,21 @@ public:
      * @brief Manually set data (useful for initial population or testing)
      */
     void SetData(std::vector<Row>&& rows) {
-        int currentFront = m_frontIndex.load(std::memory_order_relaxed);
-        int backIdx = 1 - currentFront;
-        m_buffers[backIdx] = std::move(rows);
-        m_frontIndex.store(backIdx, std::memory_order_release);
+        std::lock_guard<std::mutex> writer(m_writeMutex);
+        Publish(std::move(rows));
     }
 
     /**
      * @brief Get current row count (from front buffer)
      */
-    size_t GetRowCount() const {
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        return m_buffers[frontIdx].size();
-    }
+    size_t GetRowCount() const { return Snapshot()->size(); }
 
     /**
      * @brief Clear all data
      */
     void Clear() {
-        int currentFront = m_frontIndex.load(std::memory_order_relaxed);
-        int backIdx = 1 - currentFront;
-        m_buffers[backIdx].clear();
-        m_frontIndex.store(backIdx, std::memory_order_release);
+        std::lock_guard<std::mutex> writer(m_writeMutex);
+        Publish({});
     }
 
     // ==================== Advanced Features Helpers ====================
@@ -805,11 +820,13 @@ public:
      * @brief Get current sort state (primary sort column)
      */
     int GetSortColumn() const {
+        std::lock_guard<std::mutex> lock(m_sortMutex);
         int count = m_sortSpecCount.load(std::memory_order_acquire);
         return count > 0 ? m_sortSpecs[0].columnIndex : -1;
     }
 
     ImGuiSortDirection GetSortDirection() const {
+        std::lock_guard<std::mutex> lock(m_sortMutex);
         int count = m_sortSpecCount.load(std::memory_order_acquire);
         return count > 0 ? static_cast<ImGuiSortDirection>(m_sortSpecs[0].direction) : ImGuiSortDirection_None;
     }
@@ -820,6 +837,7 @@ public:
     int GetSortSpecCount() const { return m_sortSpecCount.load(std::memory_order_acquire); }
 
     SortSpec GetSortSpec(int index) const {
+        std::lock_guard<std::mutex> lock(m_sortMutex);
         if (index >= 0 && index < m_sortSpecCount.load(std::memory_order_acquire)) {
             return m_sortSpecs[index];
         }
@@ -845,8 +863,8 @@ public:
     void CopySelectionToClipboard() const {
         if (!m_selectionEnabled || m_selection.Size == 0) return;
 
-        int frontIdx = m_frontIndex.load(std::memory_order_acquire);
-        const std::vector<Row>& rows = m_buffers[frontIdx];
+        const RowsPtr snapshot = Snapshot();
+        const std::vector<Row>& rows = *snapshot;
 
         std::string text;
 
