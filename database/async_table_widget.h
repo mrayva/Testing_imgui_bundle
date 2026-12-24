@@ -408,6 +408,17 @@ public:
      * @brief Enable row selection (single or multi)
      */
     void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    // cells become editable once an edit callback is set (needs cell selection). the
+    // callback gets the row ids, writes, and refreshes; it returns why it could not
+    void SetEditCallback(std::function<std::string(const std::vector<CellEdit>&)> edit) {
+        m_grid.hooks.edit = std::move(edit);
+    }
+    void SetRemoveRowsCallback(std::function<std::string(const std::vector<std::uint64_t>&)> remove) {
+        m_grid.hooks.removeRows = std::move(remove);
+    }
+    // read-only, nullable, date or a list of choices
+    GridColumn& Column(size_t index) { return m_grid.columns.at(index); }
+
     // a frozen column of row numbers; click one to select its row
     void ShowRowNumbers(bool show = true) { m_grid.rowNumbers = show; }
     // cells and ranges with spreadsheet keys and copy, instead of whole rows

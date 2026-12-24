@@ -936,6 +936,37 @@ int main(int, char**) {
 
 #endif
 
+    // edit names and flags in place, or delete rows: the model is in memory
+    g_multiIndexTable->EnableCellSelection(true);
+    g_multiIndexTable->ShowRowNumbers(true);
+    g_multiIndexTable->Column(0).readOnly = true;
+    g_multiIndexTable->Column(2).options = {"Yes", "No"};
+    g_multiIndexTable->SetEditCallback([](const std::vector<db::CellEdit>& edits) -> std::string {
+        std::string error;
+        for (const db::CellEdit& edit : edits) {
+            const auto id = static_cast<std::int64_t>(edit.rowId);
+            auto entry = g_multiIndexModel->FindByIdNoUpdate(id);
+            if (!entry) {
+                error = "Row " + std::to_string(id) + " no longer exists";
+            } else if (edit.column == 1 && !edit.value.empty()) {
+                entry->name = edit.value;
+            } else if (edit.column == 2 && (edit.value == "Yes" || edit.value == "No")) {
+                entry->hasFun = edit.value == "Yes";
+            } else {
+                error = edit.column == 1 ? "A name cannot be empty" : "Has Fun is Yes or No";
+                continue;
+            }
+            if (entry) g_multiIndexModel->Upsert(*entry);
+        }
+        g_multiIndexTable->Refresh();
+        return error;
+    });
+    g_multiIndexTable->SetRemoveRowsCallback([](const std::vector<std::uint64_t>& ids) -> std::string {
+        for (const std::uint64_t id : ids) g_multiIndexModel->EraseById(static_cast<std::int64_t>(id));
+        g_multiIndexTable->Refresh();
+        return {};
+    });
+
     // Setup Reactive List Widget (phmap-backed collection)
     g_reactiveCollection = std::make_unique<DemoCollection>();
     for (int i = 0; i < 5; i++) {
