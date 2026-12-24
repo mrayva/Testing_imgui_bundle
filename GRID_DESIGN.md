@@ -296,6 +296,13 @@ The multi-index table in the demo shows both.
 - A column with `linkTo` has a small arrow in its header ("References ...") and its values are
   in the link colour, after DearSQL's foreign keys.
 
+## Theme
+
+The colours the grid paints itself (totals line, edited cell, conflict, refused change, links)
+come from ImGui's style, so light and dark both work; `Grid::colors` (`SetColors()`) replaces them,
+for instance with an application theme's roles. Context menus have DearSQL's padding and
+spacing. Not done: `imshell` itself (a whole app shell) and its icons, which need an icon font.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

@@ -160,7 +160,7 @@ struct Harness {
         if (!menu) return false;
         const ImGuiStyle& style = ImGui::GetStyle();
         const float height = ImGui::GetTextLineHeight();
-        clickAt({menu->Pos.x + 20, menu->Pos.y + style.WindowPadding.y + line * (height + style.ItemSpacing.y) + height / 2});
+        clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + line * (height + db::Grid::kMenuSpacing) + height / 2});
         return true;
     }
     // the n-th button under `lines` lines of text in a dialog
@@ -319,15 +319,15 @@ int bulk() {
     CHECK(h.popup());
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImGuiWindow* menu = h.popup();
-    const float line = ImGui::GetTextLineHeight() + style.ItemSpacing.y;
-    const float separator = style.ItemSpacing.y + 1.0f;
-    h.clickAt({menu->Pos.x + 20, menu->Pos.y + style.WindowPadding.y + 4 * line + separator + line / 2 - 2});
+    const float line = ImGui::GetTextLineHeight() + db::Grid::kMenuSpacing;
+    const float separator = db::Grid::kMenuSpacing + 1.0f;
+    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 4 * line + separator + line / 2 - 2});
     CHECK(!h.value(2, 1));
 
     h.clickAt({h.at.at({1, 1}).x, h.at.at({2, 0}).y}, 1); // a NULL cell is not the caller's to draw
     menu = h.popup();
     CHECK(menu);
-    h.clickAt({menu->Pos.x + 20, menu->Pos.y + style.WindowPadding.y + 5 * line + separator + line / 2 - 2});
+    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 5 * line + separator + line / 2 - 2});
     CHECK(h.data.size() == 5); // asks first
     CHECK(h.answer("Delete rows?##grid", 1, {"Delete", "Cancel"}, 0));
     CHECK(h.data.size() == 4 && h.value(2, 0) == "<gone>");

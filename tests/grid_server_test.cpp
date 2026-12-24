@@ -220,13 +220,43 @@ int links() {
         const ImGuiContext& g = *GImGui;
         CHECK(!g.OpenPopupStack.empty());
         const ImGuiWindow* menu = g.OpenPopupStack.back().Window;
-        const float line = ImGui::GetTextLineHeight() + g.Style.ItemSpacing.y;
-        h.clickAt({menu->Pos.x + 20, menu->Pos.y + g.Style.WindowPadding.y + 3 * line + line / 3});
+        const float line = ImGui::GetTextLineHeight() + db::Grid::kMenuSpacing;
+        h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 3 * line + line / 3});
         CHECK(h.followed.size() == 2 && h.followed[1].rowId == 3 && h.followed[1].value == "c0");
 
         h.clickAt({right, h.at.at({4, 0}).y + 17}); // row 5 has no value to follow
         CHECK(h.followed.size() == 2);
     }
+    return 0;
+}
+
+// the grid's own colours follow the style, and can be set
+int themed() {
+    Harness h(false);
+    h.grid.hooks.footer = [](const db::GridSource&, int) { return std::string_view("total"); };
+    const auto drawn = [&](ImU32 color) {
+        h.frame();
+        for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+            for (const ImDrawVert& vertex : list->VtxBuffer) {
+                if (vertex.col == color) return true;
+            }
+        }
+        return false;
+    };
+    const db::GridColors dark = db::GridColors::FromStyle();
+    ImGui::StyleColorsLight();
+    const db::GridColors light = db::GridColors::FromStyle();
+    CHECK(light.footer != dark.footer && light.footerText != dark.footerText && light.warning != dark.warning);
+    CHECK(drawn(light.footer) && !drawn(dark.footer));
+    ImGui::StyleColorsDark();
+    h.frames(2);
+
+    db::GridColors own = dark;
+    own.footer = IM_COL32(1, 2, 3, 255);
+    h.grid.colors = own;
+    CHECK(drawn(own.footer));
+    h.grid.colors.reset();
+    CHECK(!drawn(own.footer) && drawn(dark.footer));
     return 0;
 }
 
@@ -242,6 +272,7 @@ int main() {
     int result = serverSide();
     if (result == 0) result = links();
     if (result == 0) result = paging();
+    if (result == 0) result = themed();
     ImGui::DestroyContext();
     return result;
 }
