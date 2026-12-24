@@ -58,6 +58,28 @@ struct GridQuery {
     int pageSize = 0; // 0: all rows
 };
 
+// what the grid paints itself; everything else it draws is ImGui's style. an app with its own
+// theme sets Grid::colors from it
+struct GridColors {
+    ImU32 footer, footerText; // the totals line
+    ImU32 editing, conflict;  // behind the cell being edited; conflict: it changed underneath
+    ImU32 warning;            // why a change did not happen
+    ImU32 link;               // linked values and their header marks
+
+    // from the style as it is now, light or dark
+    static GridColors FromStyle() {
+        const ImVec4& window = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+        const bool dark = window.x * 0.299f + window.y * 0.587f + window.z * 0.114f < 0.5f;
+        const ImU32 warning = dark ? IM_COL32(255, 153, 77, 255) : IM_COL32(170, 80, 0, 255);
+        return {ImGui::GetColorU32(ImGuiCol_TableHeaderBg),
+                ImGui::GetColorU32(ImGuiCol_Text),
+                ImGui::GetColorU32(ImGuiCol_Header),
+                (warning & ~IM_COL32_A_MASK) | (100u << IM_COL32_A_SHIFT),
+                warning,
+                ImGui::GetColorU32(ImGuiCol_TextLink)};
+    }
+};
+
 // a cell of a linking column that the user followed
 struct CellLink {
     std::uint64_t rowId = 0;
@@ -133,6 +155,7 @@ public:
     int frozenColumns = 0;
     int frozenRows = 1;
     int scrollToRow = -1; // display index, on the next Render()
+    std::optional<GridColors> colors; // unset: from ImGui's style
     GridSelection selection; // selected rows; with cells, the rows the block touches
 
     // new rows, shown sorted and filtered as currently asked. any thread; the view is
@@ -260,6 +283,7 @@ public:
         ImGui::PopID();
     }
 
+    static constexpr float kMenuPadding = 12.0f, kMenuSpacing = 8.0f;
     static constexpr std::size_t kConfirmAbove = 100; // cells changed at once without asking
     // the true and false spellings a boolean column understands
     static constexpr std::pair<std::string_view, std::string_view> kBooleans[] = {
@@ -307,6 +331,7 @@ public:
     bool Busy() const { return m_worker.Busy(); }
 
     void Render(const char* tableId) {
+        m_colors = colors ? *colors : GridColors::FromStyle();
         bool apply = true;
         if (filterEnabled) {
             ImGui::PushID(tableId); // several grids can share a window
@@ -359,7 +384,7 @@ public:
             ImGui::PushID(tableId);
             if (ImGui::SmallButton("x##notice")) m_notice.clear();
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%s", m_notice.c_str());
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(m_colors.warning), "%s", m_notice.c_str());
             ImGui::PopID();
         }
 
@@ -514,12 +539,12 @@ private:
         const ImVec2 min(table.Min.x, table.Max.y);
         const ImVec2 max(table.Max.x, table.Max.y + height);
         ImDrawList* draw = ImGui::GetWindowDrawList();
-        draw->AddRectFilled(min, max, IM_COL32(40, 60, 90, 255));
+        draw->AddRectFilled(min, max, m_colors.footer);
         for (const FooterCell& cell : cells) {
             const std::string_view text = hooks.footer(source, cell.column);
             draw->PushClipRect({cell.clipMin, min.y}, {cell.clipMax, max.y}, true);
             draw->AddText({cell.textX, min.y + ImGui::GetStyle().CellPadding.y},
-                          IM_COL32(255, 255, 153, 255), text.data(), text.data() + text.size());
+                          m_colors.footerText, text.data(), text.data() + text.size());
             draw->PopClipRect();
         }
         // take the space, so what follows starts below the footer
@@ -592,7 +617,7 @@ private:
                 const std::string_view text = source.Text(row, col, m_scratch);
                 const std::string_view line = CellLine(text);
                 const bool linked = !columns[col].linkTo.empty();
-                if (linked) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextLink));
+                if (linked) ImGui::PushStyleColor(ImGuiCol_Text, m_colors.link);
                 ImGui::TextUnformatted(line.data(), line.data() + line.size());
                 if (linked) ImGui::PopStyleColor();
                 if (line.size() < text.size() || text.size() > 50) whole = text; // or cut off by the column
@@ -660,7 +685,7 @@ private:
                          ImGui::GetCursorScreenPos().y + (ImGui::GetTextLineHeight() - side) * 0.5f);
         const ImVec2 max(min.x + side, min.y + side);
         ImDrawList* draw = ImGui::GetWindowDrawList();
-        const ImU32 color = ImGui::GetColorU32(ImGuiCol_TextLink);
+        const ImU32 color = m_colors.link;
         draw->AddLine(ImVec2(min.x, max.y), ImVec2(max.x, min.y), color, 1.5f);
         draw->AddLine(ImVec2(min.x + side * 0.3f, min.y), ImVec2(max.x, min.y), color, 1.5f);
         draw->AddLine(ImVec2(max.x, min.y), ImVec2(max.x, max.y - side * 0.3f), color, 1.5f);
@@ -739,13 +764,19 @@ private:
         // tied to the row's id: the menu must not move on to whatever lands here next
         char id[64];
         std::snprintf(id, sizeof(id), "ctx##%llu_%d_%d", static_cast<unsigned long long>(source.RowId(row)), idx, column);
-        if (ImGui::BeginPopupContextItem(id)) {
+        // the popup takes its padding as it opens
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kMenuPadding, kMenuPadding));
+        const bool open = ImGui::BeginPopupContextItem(id);
+        ImGui::PopStyleVar();
+        if (open) {
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(kMenuSpacing, kMenuSpacing));
             if (builtIn) {
                 CellMenuItems(source, row, column >= 0 ? column : m_menuColumn);
                 if (hooks.rowMenu) ImGui::Separator();
             }
             if (hooks.rowMenu) hooks.rowMenu(source, row, position);
             if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+            ImGui::PopStyleVar();
             ImGui::EndPopup();
         }
     }
@@ -1551,8 +1582,7 @@ private:
     }
 
     void DrawEditor(const GridView& view, int idx) {
-        ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, m_editor.Conflicted() ? IM_COL32(150, 90, 20, 255)
-                                                                                : IM_COL32(50, 80, 130, 255));
+        ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, m_editor.Conflicted() ? m_colors.conflict : m_colors.editing);
         if (m_conflictOpen) { // waiting for an answer
             const std::string_view line = CellLine(m_editor.Result());
             ImGui::TextUnformatted(line.data(), line.data() + line.size());
@@ -1916,6 +1946,7 @@ private:
     bool m_startEdit = false, m_nullRequested = false, m_removeRequested = false;
     bool m_conflictOpen = false;
     Inspected m_inspected;
+    GridColors m_colors{}; // this frame's
     std::optional<CellEdit> m_toggle; // a checkbox clicked this frame
     std::vector<CellEdit> m_pendingEdits;
     std::vector<std::uint64_t> m_pendingRemoval;

@@ -237,7 +237,7 @@ bool pick(Harness& h, int entry) {
     if (g.OpenPopupStack.empty() || !g.OpenPopupStack[0].Window) return false;
     const ImGuiWindow* menu = g.OpenPopupStack[0].Window;
     const float line = ImGui::GetTextLineHeight();
-    h.io().AddMousePosEvent(menu->Pos.x + 20, menu->Pos.y + g.Style.WindowPadding.y + entry * (line + g.Style.ItemSpacing.y) + line / 2);
+    h.io().AddMousePosEvent(menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + entry * (line + db::Grid::kMenuSpacing) + line / 2);
     h.frame();
     h.button(0, true);
     h.button(0, false);

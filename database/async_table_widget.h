@@ -432,6 +432,9 @@ public:
     void AddValueFilter(ValueFilter filter) { m_grid.AddValueFilter(std::move(filter)); }
     void ClearValueFilters() { m_grid.ClearValueFilters(); }
 
+    // in place of the colors taken from ImGui's style
+    void SetColors(const GridColors& colors) { m_grid.colors = colors; }
+
     // the current cell's whole value, to read or edit; put it where you like
     void RenderInspector() { m_grid.RenderInspector(); }
 

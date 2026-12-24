@@ -273,6 +273,12 @@ void Gui() {
         if (ImGui::Button("Click Me")) {
             // Do something
         }
+        ImGui::SameLine();
+        static bool lightTheme = false; // the tables take their colors from the style
+        if (ImGui::Checkbox("Light theme", &lightTheme)) {
+            if (lightTheme) ImGui::StyleColorsLight();
+            else ImGui::StyleColorsDark();
+        }
 
         ImGui::Separator();
 
