@@ -18,6 +18,7 @@ int main() {
 
     db::AsyncTableWidget table;
     table.AddColumn("ID");
+    table.SetColumnTypedExtractor(0, [](const auto& row) { return std::any(row.columns[0]); });
     table.SetRefreshCallback([](auto& rows) {
         for (int i = 0; i < 200; ++i)
             rows.push_back(db::AsyncTableWidget::Row{{"a long enough cell value " + std::to_string(i)}});
@@ -52,6 +53,9 @@ int main() {
             collection.erase(collection.push_back(2.5, i));
         flex.Publish(frameBytes);
         flex.Sync();
+        const auto direction = i % 2 ? ImGuiSortDirection_Ascending : ImGuiSortDirection_Descending;
+        table.SetSort(0, direction);
+        list.SetSort(1, direction);
         ImGui::NewFrame();
         ImGui::Begin("w");
         table.Render();
