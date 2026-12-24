@@ -31,6 +31,7 @@ struct GridColumn {
     bool readOnly = false;
     bool nullable = false;                    // offers Set NULL
     bool date = false;                        // edited with a calendar, as YYYY-MM-DD
+    bool time = false;                        // a time picker, HH:MM[:SS]; with date, both
     bool boolean = false;                     // a checkbox, for true/false, t/f, yes/no and 1/0
     std::vector<std::string> options = {};    // edited by picking one of these
     // what this column's values point at, for "Go to ..." (needs hooks.follow)
@@ -389,6 +390,9 @@ public:
         }
         ImGui::TableSetupScrollFreeze(frozenColumns + m_offset, frozenRows);
         ImGui::TableHeadersRow();
+        for (int col = 0; col < columnCount; ++col) {
+            if (!columns[col].linkTo.empty() && ImGui::TableSetColumnIndex(col + m_offset)) LinkMarker(col);
+        }
         if (rowNumbers && ImGui::TableSetColumnIndex(0)) {
             // as wide as the last number, so it does not grow while scrolling
             char widest[16];
@@ -587,7 +591,10 @@ private:
             } else {
                 const std::string_view text = source.Text(row, col, m_scratch);
                 const std::string_view line = CellLine(text);
+                const bool linked = !columns[col].linkTo.empty();
+                if (linked) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextLink));
                 ImGui::TextUnformatted(line.data(), line.data() + line.size());
+                if (linked) ImGui::PopStyleColor();
                 if (line.size() < text.size() || text.size() > 50) whole = text; // or cut off by the column
             }
             bool onArrow = false;
@@ -637,6 +644,31 @@ private:
     }
 
     // ---- links ----
+
+    // a small arrow after the header's name, saying the column leads somewhere
+    void LinkMarker(int column) {
+        ImGuiTable* table = ImGui::GetCurrentTable();
+        ImGuiTableColumn& bounds = table->Columns[column + m_offset];
+        const std::string& header = columns[column].header;
+        const float side = ImGui::GetTextLineHeight() * 0.6f;
+        const float after = bounds.WorkMinX +
+                            ImGui::CalcTextSize(header.c_str(), header.c_str() + header.size(), true).x +
+                            ImGui::GetStyle().ItemInnerSpacing.x;
+        // the column is sized to fit it, when it sizes itself
+        bounds.ContentMaxXHeadersIdeal = ImMax(bounds.ContentMaxXHeadersIdeal, after + side);
+        const ImVec2 min(ImMin(after, bounds.WorkMaxX - side),
+                         ImGui::GetCursorScreenPos().y + (ImGui::GetTextLineHeight() - side) * 0.5f);
+        const ImVec2 max(min.x + side, min.y + side);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImU32 color = ImGui::GetColorU32(ImGuiCol_TextLink);
+        draw->AddLine(ImVec2(min.x, max.y), ImVec2(max.x, min.y), color, 1.5f);
+        draw->AddLine(ImVec2(min.x + side * 0.3f, min.y), ImVec2(max.x, min.y), color, 1.5f);
+        draw->AddLine(ImVec2(max.x, min.y), ImVec2(max.x, max.y - side * 0.3f), color, 1.5f);
+        if (ImGui::IsWindowHovered() && table->InnerClipRect.Contains(ImGui::GetMousePos()) &&
+            ImGui::IsMouseHoveringRect(min, max)) {
+            ImGui::SetTooltip("References %s", columns[column].linkTo.c_str());
+        }
+    }
 
     bool CanFollow(const GridSource& source, int row, int column) const {
         return hooks.follow && column >= 0 && column < static_cast<int>(columns.size()) &&
@@ -1382,9 +1414,11 @@ private:
             }
             if (options.empty()) options = {"true", "false"};
         }
-        const CellEditor::Kind kind = !options.empty() ? CellEditor::Kind::Options
-                                      : column.date    ? CellEditor::Kind::Date
-                                                       : CellEditor::Kind::Text;
+        const CellEditor::Kind kind = !options.empty()           ? CellEditor::Kind::Options
+                                      : column.date && column.time ? CellEditor::Kind::DateTime
+                                      : column.date               ? CellEditor::Kind::Date
+                                      : column.time               ? CellEditor::Kind::Time
+                                                                  : CellEditor::Kind::Text;
         m_editor.Start(view.source->RowId(row), m_cursor.column, kind, value, null, typed, &options,
                        column.nullable);
         m_editRow = m_cursor.row;
@@ -1415,7 +1449,8 @@ private:
                 typed += utf8;
             }
             if (!typed.empty() && CanEdit(m_cursor.column) && columns[m_cursor.column].options.empty() &&
-                !columns[m_cursor.column].date && !columns[m_cursor.column].boolean) {
+                !columns[m_cursor.column].date && !columns[m_cursor.column].time &&
+                !columns[m_cursor.column].boolean) {
                 StartEdit(view, &typed);
             }
         }

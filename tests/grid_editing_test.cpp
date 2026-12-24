@@ -367,6 +367,61 @@ int pickers() {
     return 0;
 }
 
+// a date with a time waits for Save; the parts not touched are written back as they were
+int dateAndTime() {
+    Harness h;
+    h.grid.columns[3].time = true;
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float side = ImGui::GetFrameHeight() * 1.3f;
+    // the last day of march 2026's first week, a sunday
+    const auto firstOfMarch = [&](const ImGuiWindow* picker) {
+        h.clickAt({picker->Pos.x + style.WindowPadding.x + 6 * (side + style.ItemSpacing.x) + side / 2,
+                   picker->Pos.y + style.WindowPadding.y + ImGui::GetFrameHeight() + style.ItemSpacing.y +
+                       ImGui::GetFrameHeight() / 2});
+    };
+    h.click(1, 3);
+    h.key(ImGuiKey_Enter);
+    CHECK(h.popup());
+    firstOfMarch(h.popup());
+    CHECK(h.grid.Editing() && h.applied.empty()); // a day alone does not save
+    h.key(ImGuiKey_Enter);
+    CHECK(!h.grid.Editing() && h.value(1, 3) == "2026-03-01 08:30");
+
+    // fraction, zone, separator and seconds survive
+    h.data[1].cells[3] = "2026-03-10T23:05:09.250+02:00";
+    h.publish();
+    h.frames(3);
+    h.click(2, 3);
+    h.key(ImGuiKey_Enter);
+    CHECK(h.popup());
+    int scrolled = 0; // each list shows the current time: 23 and 05 are below the first screen or not
+    for (const ImGuiWindow* window : GImGui->Windows) {
+        if (window->Active && std::string(window->Name).find("##hours") != std::string::npos) scrolled += window->Scroll.y > 0;
+    }
+    CHECK(scrolled == 1);
+    firstOfMarch(h.popup());
+    h.key(ImGuiKey_Enter);
+    CHECK(h.value(2, 3) == "2026-03-01T23:05:09.250+02:00");
+
+    // escape abandons the pick
+    h.click(3, 3);
+    h.key(ImGuiKey_Enter);
+    firstOfMarch(h.popup());
+    h.key(ImGuiKey_Escape);
+    CHECK(!h.grid.Editing() && h.value(3, 3) == "2026-03-10 08:30");
+
+    // saving what was not touched writes nothing, even if it cannot be read
+    const std::size_t before = h.applied.size();
+    h.data[3].cells[3] = "soon";
+    h.publish();
+    h.frames(3);
+    h.click(4, 3);
+    h.key(ImGuiKey_Enter);
+    h.key(ImGuiKey_Enter);
+    CHECK(!h.grid.Editing() && h.value(4, 3) == "soon" && h.applied.size() == before);
+    return 0;
+}
+
 // scrolling the editor out of sight neither writes nor drops what is being typed
 int scrolling() {
     for (bool sideways : {true, false}) {
@@ -423,6 +478,7 @@ int main() {
     if (result == 0) result = conflicts();
     if (result == 0) result = bulk();
     if (result == 0) result = pickers();
+    if (result == 0) result = dateAndTime();
     if (result == 0) result = scrolling();
     if (result == 0) result = readOnlyWithoutCallback();
     ImGui::DestroyContext();

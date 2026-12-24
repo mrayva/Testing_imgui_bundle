@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,7 +55,7 @@ inline std::vector<std::vector<std::string>> ParseDelimited(std::string_view tex
  */
 class CellEditor {
 public:
-    enum class Kind { Text, Options, Date };
+    enum class Kind { Text, Options, Date, Time, DateTime };
     // what happened this frame. Commit means Result() is what the user wants
     enum class Outcome { Open, Commit, Cancel };
 
@@ -87,7 +89,7 @@ public:
         // long and multi-line values get a box of their own
         m_kind = kind;
         m_box = kind != Kind::Text || m_buffer.size() > 80 || m_buffer.find('\n') != std::string::npos;
-        if (kind == Kind::Date) ReadDate();
+        if (HasDate() || HasTime()) ReadWhen();
     }
 
     void Stop() { m_active = false; }
@@ -159,8 +161,8 @@ private:
                     outcome = Outcome::Commit;
                 }
             }
-        } else if (m_kind == Kind::Date) {
-            outcome = DrawCalendar();
+        } else if (HasDate() || HasTime()) {
+            outcome = DrawPicker();
         } else {
             if (!m_activated) ImGui::SetKeyboardFocusHere();
             ImGui::InputTextMultiline("##celltext", &m_buffer, ImVec2(360.0f, ImGui::GetTextLineHeight() * 8),
@@ -203,35 +205,162 @@ private:
         io.InputQueueCharacters.resize(0);
     }
 
-    // YYYY-MM-DD, then anything, which is kept
-    void ReadDate() {
-        using namespace std::chrono;
+    bool HasDate() const { return m_kind == Kind::Date || m_kind == Kind::DateTime; }
+    bool HasTime() const { return m_kind == Kind::Time || m_kind == Kind::DateTime; }
+
+    static std::tm Now() {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+#ifdef _MSC_VER
+        localtime_s(&local, &now);
+#else
+        localtime_r(&now, &local);
+#endif
+        return local;
+    }
+
+    void SetDay(const std::tm& when) {
+        m_year = m_shownYear = when.tm_year + 1900;
+        m_month = m_shownMonth = static_cast<unsigned>(when.tm_mon + 1);
+        m_day = static_cast<unsigned>(when.tm_mday);
+    }
+
+    // YYYY-MM-DD, then for a time HH:MM[:SS]; whatever follows (fraction, zone) is kept.
+    // what cannot be read is left as it is until something is picked
+    void ReadWhen() {
+        SetDay(Now());
+        m_picked = false;
+        m_hour = m_minute = m_second = 0;
+        m_seconds = true;
+        m_separator = ' ';
+        m_suffix.clear();
+        m_scrollTime = kScrollFrames;
+        if (!HasDate()) {
+            ReadTime(m_buffer.c_str());
+            return;
+        }
         int year = 0;
         unsigned month = 0, day = 0;
         int used = 0;
-        if (std::sscanf(m_buffer.c_str(), "%d-%u-%u%n", &year, &month, &day, &used) == 3 &&
-            year_month_day(std::chrono::year(year), std::chrono::month(month), std::chrono::day(day)).ok()) {
-            m_year = year;
-            m_month = month;
-            m_suffix = m_buffer.substr(used);
-        } else {
-            const year_month_day today{floor<days>(system_clock::now())};
-            m_year = static_cast<int>(today.year());
-            m_month = static_cast<unsigned>(today.month());
-            m_suffix.clear();
+        if (std::sscanf(m_buffer.c_str(), "%d-%u-%u%n", &year, &month, &day, &used) != 3 ||
+            !std::chrono::year_month_day(std::chrono::year(year), std::chrono::month(month), std::chrono::day(day))
+                 .ok()) {
+            return;
+        }
+        m_year = m_shownYear = year;
+        m_month = m_shownMonth = month;
+        m_day = day;
+        m_picked = true;
+        m_suffix = m_buffer.substr(used);
+        if (HasTime() && (m_suffix.starts_with(' ') || m_suffix.starts_with('T'))) {
+            const char separator = m_suffix.front();
+            if (ReadTime(m_buffer.c_str() + used + 1)) m_separator = separator;
         }
     }
 
-    Outcome DrawCalendar() {
-        using namespace std::chrono;
-        Outcome outcome = Outcome::Open;
-        if (ImGui::ArrowButton("##previous", ImGuiDir_Left) && --m_month == 0) m_month = 12, --m_year;
-        ImGui::SameLine();
-        ImGui::Text("%04d-%02u", m_year, m_month);
-        ImGui::SameLine();
-        if (ImGui::ArrowButton("##next", ImGuiDir_Right) && ++m_month == 13) m_month = 1, ++m_year;
+    bool ReadTime(const char* text) {
+        int hour = 0, minute = 0, second = 0, used = 0, more = 0;
+        if (std::sscanf(text, "%d:%d%n", &hour, &minute, &used) != 2 || hour < 0 || hour > 23 || minute < 0 ||
+            minute > 59) {
+            return false;
+        }
+        m_seconds = std::sscanf(text + used, ":%d%n", &second, &more) == 1 && second >= 0 && second <= 60;
+        m_hour = hour;
+        m_minute = minute;
+        m_second = m_seconds ? second : 0;
+        m_suffix = text + used + (m_seconds ? more : 0);
+        return true;
+    }
 
-        const year_month_day first{std::chrono::year(m_year) / std::chrono::month(m_month) / 1};
+    void WriteWhen() {
+        char text[48];
+        std::string out;
+        if (HasDate()) {
+            std::snprintf(text, sizeof(text), "%04d-%02u-%02u", m_year, m_month, m_day);
+            out = text;
+        }
+        if (HasTime()) {
+            if (HasDate()) out += m_separator;
+            std::snprintf(text, sizeof(text), "%02d:%02d", m_hour, m_minute);
+            out += text;
+            if (m_seconds || m_second) {
+                std::snprintf(text, sizeof(text), ":%02d", m_second);
+                out += text;
+            }
+        }
+        m_buffer = out + m_suffix;
+    }
+
+    // a date is done when its day is clicked; with a time there is a button to save
+    Outcome DrawPicker() {
+        Outcome outcome = Outcome::Open;
+        if (HasDate()) {
+            ImGui::BeginGroup();
+            DrawCalendar(outcome);
+            ImGui::EndGroup();
+        }
+        if (HasTime()) {
+            if (HasDate()) ImGui::SameLine();
+            ImGui::BeginGroup();
+            DrawTime();
+            ImGui::EndGroup();
+        }
+
+        // whole days from today, at midnight
+        const auto day = [&](const char* label, int offset) {
+            if (ImGui::Button(label)) {
+                std::tm when = Now();
+                when.tm_mday += offset;
+                when.tm_hour = 12; // away from any change of clocks
+                std::mktime(&when);
+                SetDay(when);
+                m_picked = true;
+                m_hour = m_minute = m_second = 0;
+                m_scrollTime = kScrollFrames;
+                WriteWhen();
+                if (!HasTime()) outcome = Outcome::Commit;
+            }
+            ImGui::SameLine();
+        };
+        if (HasTime()) {
+            if (ImGui::Button("Now")) {
+                const std::tm now = Now();
+                SetDay(now);
+                m_hour = now.tm_hour;
+                m_minute = now.tm_min;
+                m_second = now.tm_sec;
+                WriteWhen();
+                outcome = Outcome::Commit;
+            }
+            ImGui::SameLine();
+        }
+        if (HasDate()) {
+            day("Today", 0);
+            day("Tomorrow", 1);
+            day("Yesterday", -1);
+        }
+        if (m_nullable && ImGui::Button("Set NULL")) {
+            m_setNull = true;
+            outcome = Outcome::Commit;
+        }
+        ImGui::NewLine();
+        if (HasTime()) {
+            if (ImGui::Button("Save") || ImGui::IsKeyPressed(ImGuiKey_Enter, false)) outcome = Outcome::Commit;
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) outcome = Outcome::Cancel;
+        }
+        return outcome;
+    }
+
+    void DrawCalendar(Outcome& outcome) {
+        using namespace std::chrono;
+        if (ImGui::ArrowButton("##previous", ImGuiDir_Left) && --m_shownMonth == 0) m_shownMonth = 12, --m_shownYear;
+        ImGui::SameLine();
+        ImGui::Text("%04d-%02u", m_shownYear, m_shownMonth);
+        ImGui::SameLine();
+        if (ImGui::ArrowButton("##next", ImGuiDir_Right) && ++m_shownMonth == 13) m_shownMonth = 1, ++m_shownYear;
+
+        const year_month_day first{std::chrono::year(m_shownYear) / std::chrono::month(m_shownMonth) / 1};
         const unsigned lead = weekday(sys_days(first)).iso_encoding() - 1; // monday first
         const unsigned count = static_cast<unsigned>(
             year_month_day_last(first.year(), month_day_last(first.month())).day());
@@ -242,19 +371,51 @@ private:
                 ImGui::Dummy(ImVec2(side, ImGui::GetFrameHeight()));
                 continue;
             }
-            char label[8], value[40];
-            std::snprintf(label, sizeof(label), "%u", cell - lead + 1);
-            std::snprintf(value, sizeof(value), "%04d-%02u-%02u", m_year, m_month, cell - lead + 1);
+            const unsigned number = cell - lead + 1;
+            char label[8];
+            std::snprintf(label, sizeof(label), "%u", number);
+            const bool chosen = m_picked && number == m_day && m_shownMonth == m_month && m_shownYear == m_year;
+            if (chosen) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
             if (ImGui::Button(label, ImVec2(side, 0))) {
-                m_buffer = value + m_suffix;
-                outcome = Outcome::Commit;
+                m_year = m_shownYear;
+                m_month = m_shownMonth;
+                m_day = number;
+                m_picked = true;
+                WriteWhen();
+                if (!HasTime()) outcome = Outcome::Commit;
             }
+            if (chosen) ImGui::PopStyleColor();
         }
-        if (m_nullable && ImGui::Button("Set NULL")) {
-            m_setNull = true;
-            outcome = Outcome::Commit;
-        }
-        return outcome;
+    }
+
+    // hours, minutes and seconds, each a short list
+    void DrawTime() {
+        const float line = ImGui::GetTextLineHeightWithSpacing();
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const ImVec2 size(ImGui::CalcTextSize("00").x + style.ScrollbarSize + style.WindowPadding.x * 2 +
+                              style.ItemSpacing.x,
+                          line * 7);
+        const auto list = [&](const char* id, int& value, int count) {
+            const bool show = m_scrollTime > 0;
+            if (ImGui::BeginChild(id, size, ImGuiChildFlags_Borders)) {
+                for (int i = 0; i < count; ++i) {
+                    char label[8];
+                    std::snprintf(label, sizeof(label), "%02d", i);
+                    if (ImGui::Selectable(label, i == value, ImGuiSelectableFlags_NoAutoClosePopups)) {
+                        value = i;
+                        WriteWhen();
+                    }
+                    if (show && i == value) ImGui::SetScrollHereY(0.5f);
+                }
+            }
+            ImGui::EndChild();
+        };
+        list("##hours", m_hour, 24);
+        ImGui::SameLine();
+        list("##minutes", m_minute, 60);
+        ImGui::SameLine();
+        list("##seconds", m_second, 60);
+        if (m_scrollTime > 0) --m_scrollTime;
     }
 
     bool m_active = false;
@@ -268,8 +429,13 @@ private:
     bool m_nullable = false;
     bool m_typed = false, m_started = false, m_activated = false, m_conflict = false, m_setNull = false;
     int m_moveRows = 0, m_moveColumns = 0;
-    int m_year = 2000;
-    unsigned m_month = 1;
+    int m_year = 2000, m_shownYear = 2000; // picked, and on the calendar
+    unsigned m_month = 1, m_shownMonth = 1, m_day = 1;
+    int m_hour = 0, m_minute = 0, m_second = 0;
+    bool m_picked = false, m_seconds = true;
+    static constexpr int kScrollFrames = 3; // a new list does not know its height at once
+    int m_scrollTime = 0;                   // frames left to bring the chosen time into view
+    char m_separator = ' ';
 };
 
 } // namespace db
