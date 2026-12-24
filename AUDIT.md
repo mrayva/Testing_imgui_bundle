@@ -29,9 +29,12 @@ Everything else, and all the performance items, are still open.
 
 ## Performance
 
-- `Disconnect()` joins the connect thread on the UI thread: up to the 5 s timeout frozen.
-- "Update Rows" runs one unindexed `UPDATE` per row, outside a transaction, on the UI
-  thread: quadratic, 10 000 rows is about 10^8 row visits.
+- Fixed: `Disconnect()` (and `Connect()`) joined the connect thread on the UI thread, frozen
+  for up to the 5 s timeout. A pending attempt is now abandoned and joined later (only the
+  app's exit still waits for it).
+- Fixed: "Update Rows" ran one unindexed `UPDATE` per row, outside a transaction, on the UI
+  thread. `foo(id)` is indexed, the update is one transaction (`database/foo_updates.h`) and
+  it runs on a worker (not on the web, which has none).
 - `FlexbufferTableWidget` allocates an O(rows) index vector and rescans for its filter
   every frame. (Fixed in the other two widgets, as is their O(selected × rows)
   selection lookup.)

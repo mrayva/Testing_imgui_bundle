@@ -29,6 +29,7 @@ NatsClient::NatsClient() {
 
 NatsClient::~NatsClient() {
     Disconnect();
+    JoinAttempts(true);
     nats_Close();
 }
 
@@ -41,7 +42,7 @@ bool NatsClient::Connect(const std::string& url) {
         return false;
     }
 
-    // Ensure prior connection attempt is fully stopped and joined before starting a new one.
+    // drop the current connection or attempt; this does not wait for the attempt
     Disconnect();
 
     {
@@ -49,60 +50,50 @@ bool NatsClient::Connect(const std::string& url) {
         m_status = "Connecting...";
         m_lastError = "";
     }
-    m_stopRequested.store(false, std::memory_order_release);
-
-    std::string urlCopy = url;
-    m_connectThread = std::thread([this, urlCopy]() {
+    const auto generation = m_generation.load(std::memory_order_acquire);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread thread([this, url, generation, done]() {
         natsOptions* opts = nullptr;
         natsOptions_Create(&opts);
-        natsOptions_SetURL(opts, urlCopy.c_str());
+        natsOptions_SetURL(opts, url.c_str());
         natsOptions_SetTimeout(opts, 5000); // 5 second timeout
 
         natsConnection* conn = nullptr;
         natsStatus s = natsConnection_Connect(&conn, opts);
         natsOptions_Destroy(opts);
 
-        if (m_stopRequested.load(std::memory_order_acquire)) {
-            if (conn) {
-                natsConnection_Close(conn);
-                natsConnection_Destroy(conn);
-            }
-            return;
-        }
-
-        if (s == NATS_OK) {
-            auto nd = std::make_unique<NativeData>();
-            nd->conn = conn;
-            {
-                std::lock_guard<std::mutex> lock(m_stateMutex);
-                if (m_stopRequested.load(std::memory_order_acquire)) {
-                    // Disconnect won during connect setup; drop this connection.
-                    if (nd->conn) {
-                        natsConnection_Close(nd->conn);
-                        natsConnection_Destroy(nd->conn);
-                    }
-                } else {
-                    m_nativeData = nd.release();
-                    m_status = "Connected";
-                    m_connected.store(true, std::memory_order_release);
-                }
-            }
-        } else {
-            {
-                std::lock_guard<std::mutex> lock(m_stateMutex);
-                if (!m_stopRequested.load(std::memory_order_acquire)) {
-                    m_status = "Failed";
-                    m_lastError = natsStatus_GetText(s);
-                }
-            }
-            if (!m_stopRequested.load(std::memory_order_acquire)) {
-                m_connected.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (m_generation.load(std::memory_order_acquire) != generation) {
+                // disconnected or replaced meanwhile: leave the state alone
+            } else if (s == NATS_OK) {
+                m_nativeData = new NativeData{conn, {}};
+                conn = nullptr;
+                m_status = "Connected";
+                m_connected.store(true, std::memory_order_release);
+            } else {
+                m_status = "Failed";
+                m_lastError = natsStatus_GetText(s);
                 std::cerr << "NATS connection failed: " << natsStatus_GetText(s) << std::endl;
             }
         }
+        if (conn) {
+            natsConnection_Close(conn);
+            natsConnection_Destroy(conn);
+        }
+        done->store(true, std::memory_order_release);
     });
+    m_attempts.push_back({std::move(thread), std::move(done)});
 
     return true;
+}
+
+void NatsClient::JoinAttempts(bool all) {
+    std::erase_if(m_attempts, [all](ConnectAttempt& attempt) {
+        if (!all && !attempt.done->load(std::memory_order_acquire)) return false;
+        attempt.thread.join();
+        return true;
+    });
 }
 
 std::string NatsClient::GetConnectionStatus() const {
@@ -126,12 +117,10 @@ void NatsClient::UpdateError(const std::string& error) {
 }
 
 void NatsClient::Disconnect() {
-    m_stopRequested.store(true, std::memory_order_release);
-    if (m_connectThread.joinable()) {
-        m_connectThread.join();
-    }
+    JoinAttempts(false);
 
     std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_generation.fetch_add(1, std::memory_order_acq_rel); // abandons a pending attempt
     if (m_nativeData) {
         NativeData* nd = (NativeData*)m_nativeData;
         for (auto sub : nd->subs) {
