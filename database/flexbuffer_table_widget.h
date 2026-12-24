@@ -17,7 +17,7 @@
 #include <flatbuffers/flexbuffers.h>
 
 #include "imgui.h"
-#include "sorted_rows.h"
+#include "grid/grid.h"
 
 namespace db {
 
@@ -77,7 +77,18 @@ public:
         return Publish(buffer.data(), buffer.size());
     }
 
-    /** Call once at the beginning of each UI frame. */
+    /** Size of the largest frame waiting for Sync(), 0 if none. Consumer only. */
+    std::size_t PendingSize() const {
+        std::size_t size = 0;
+        for (const auto& slot : m_slots) {
+            if (slot.state.load(std::memory_order_acquire) == SlotState::Ready) {
+                size = std::max(size, slot.size);
+            }
+        }
+        return size;
+    }
+
+    /** Takes the newest waiting frame. One consumer at a time. */
     bool Sync() {
         bool changed = false;
         int newest = -1;
@@ -108,7 +119,6 @@ public:
             }
         }
 
-        m_uiMissedCount = m_missedCount.load(std::memory_order_relaxed);
         return changed;
     }
 
@@ -125,7 +135,7 @@ public:
         return flexbuffers::GetRoot(active.data.data(), active.size);
     }
 
-    std::size_t MissedCount() const { return m_uiMissedCount; }
+    std::size_t MissedCount() const { return m_missedCount.load(std::memory_order_relaxed); }
 
 private:
     std::array<Slot, 3> m_slots{};
@@ -133,7 +143,6 @@ private:
     std::mutex m_producerMutex;
     std::uint64_t m_nextSequence = 0;
     std::atomic<std::size_t> m_missedCount{0};
-    std::size_t m_uiMissedCount = 0;
 };
 
 /**
@@ -147,8 +156,8 @@ private:
  * }
  *
  * Columns are configured by map key, so the producer can add fields without
- * changing the C++ row type. Decode happens only when Sync() receives a new
- * binary frame, never while ImGui is traversing the active mailbox slot.
+ * changing the C++ row type. A frame is decoded once, when Sync() picks it up: small
+ * ones before Sync() returns, large ones on a worker, so the rows appear a little later.
  */
 template <std::size_t MaxBinarySize>
 class FlexbufferTableWidget {
@@ -167,26 +176,68 @@ public:
 
     using Mailbox = LockFreeFlexbufferMailbox<MaxBinarySize>;
 
+    // larger frames are decoded off the UI thread (about 2 ms of work at this size)
+    static constexpr std::size_t kInlineDecodeBytes = 256 * 1024;
+
     FlexbufferTableWidget() {
         static int counter = 0;
         m_tableId = "FlexbufferTable##" + std::to_string(counter++);
+        m_grid.flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX |
+                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate |
+                       ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit;
+        m_grid.hooks.status = [this] {
+            if (MissedCount() > 0) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%zu binary frames dropped)", MissedCount());
+            }
+        };
     }
 
-    Mailbox& MailboxRef() { return m_mailbox; }
+    Mailbox& MailboxRef
+() { return m_mailbox; }
 
+    // set the columns up before frames arrive
     void AddColumn(std::string key, std::string header, float width = 0.0f) {
+        m_grid.columns.push_back({header, width, ImGuiTableColumnFlags_None});
         m_columns.push_back(Column{std::move(key), std::move(header), width});
     }
 
     bool Publish(const std::uint8_t* data, std::size_t size) { return m_mailbox.Publish(data, size); }
     bool Publish(const flexbuffers::Builder& builder) { return m_mailbox.Publish(builder); }
 
-    void EnableFilter(bool enable = true) { m_filterEnabled = enable; }
-    void EnableSelection(bool enable = true) { m_selectionEnabled = enable; }
-    const ImGuiSelectionBasicStorage& GetSelection() const { return m_selection; }
-    ImGuiSelectionBasicStorage& GetSelection() { return m_selection; }
+    void EnableFilter(bool enable = true) { m_grid.filterEnabled = enable; }
+    void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    const ImGuiSelectionBasicStorage& GetSelection() const { return m_grid.selection; }
+    ImGuiSelectionBasicStorage& GetSelection() { return m_grid.selection; }
 
+    /** Call once per UI frame. */
     void Sync() {
+        {
+            std::unique_lock<std::mutex> consumer(m_consumerMutex, std::try_to_lock);
+            if (!consumer.owns_lock()) {
+                return; // the worker is decoding; a newer frame is picked up after it
+            }
+            const std::size_t pending = m_mailbox.PendingSize();
+            if (pending == 0) {
+                return;
+            }
+            if (pending <= kInlineDecodeBytes) {
+                Decode();
+                return;
+            }
+        }
+        m_decoder.Request([this] {
+            std::lock_guard<std::mutex> consumer(m_consumerMutex);
+            Decode();
+        });
+    }
+
+    // true while a large frame, sort or filter is still being worked on
+    bool IsBusy() const { return m_decoder.Busy() || m_grid.Busy(); }
+
+private:
+    // call with m_consumerMutex held
+    void Decode() {
         if (!m_mailbox.Sync()) {
             return;
         }
@@ -195,7 +246,7 @@ public:
         const auto [data, size] = m_mailbox.ActiveFrame();
         std::vector<std::uint8_t> reuse;
         if (!flexbuffers::VerifyBuffer(data, size, &reuse)) {
-            ++m_invalidCount;
+            m_invalidCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         const auto root = m_mailbox.Root();
@@ -205,8 +256,7 @@ public:
 
         const auto rowsRef = root.AsMap()["rows"];
         if (!rowsRef.IsVector()) {
-            m_rows.clear();
-            m_order.clear();
+            m_grid.SetSource(std::make_shared<const RowsSource>(std::vector<Row>{}));
             return;
         }
 
@@ -231,121 +281,78 @@ public:
             decoded.push_back(std::move(row));
         }
 
-        m_rows = std::move(decoded);
-        ApplySort();
+        m_grid.SetSource(std::make_shared<const RowsSource>(std::move(decoded)));
     }
 
-    std::size_t GetRowCount() const { return m_rows.size(); }
-    std::size_t MissedCount() const { return m_mailbox.MissedCount() + m_invalidCount; }
+public:
+    std::size_t GetRowCount() const { return static_cast<std::size_t>(m_grid.View()->rows()); }
+    std::size_t MissedCount() const {
+        return m_mailbox.MissedCount() + m_invalidCount.load(std::memory_order_relaxed);
+    }
     // row is a display position: sorting changes which row that is
-    const std::string& GetCell(std::size_t row, std::size_t column) const {
-        return m_rows.at(SourceIndex(row)).columns.at(column);
+    std::string GetCell(std::size_t row, std::size_t column) const {
+        const auto view = m_grid.View();
+        if (row >= static_cast<std::size_t>(view->rows())) {
+            throw std::out_of_range("FlexbufferTableWidget::GetCell");
+        }
+        const auto& source = static_cast<const RowsSource&>(*view->source);
+        return source.rows[view->Row(static_cast<int>(row))].columns.at(column);
     }
 
-    void Render() {
-        if (m_filterEnabled) {
-            ImGui::InputText(("Filter##" + m_tableId).c_str(), m_filterBuffer, sizeof(m_filterBuffer));
-            ImGui::SameLine();
-            if (ImGui::Button(("Clear##" + m_tableId).c_str())) {
-                m_filterBuffer[0] = '\0';
-            }
-        }
-
-        std::vector<int> visible;
-        visible.reserve(m_rows.size());
-        for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
-            if (!m_filterEnabled || m_filterBuffer[0] == '\0' || RowMatches(m_rows[SourceIndex(i)])) {
-                visible.push_back(i);
-            }
-        }
-
-        ImGui::Text("%zu rows", visible.size());
-        if (MissedCount() > 0) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%zu binary frames dropped)", MissedCount());
-        }
-
-        if (!ImGui::BeginTable(m_tableId.c_str(), static_cast<int>(m_columns.size()),
-                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-                                   ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate | ImGuiTableFlags_Resizable |
-                                   ImGuiTableFlags_SizingFixedFit)) {
-            return;
-        }
-
-        for (const auto& column : m_columns) {
-            ImGui::TableSetupColumn(column.header.c_str(), ImGuiTableColumnFlags_None, column.width);
-        }
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableHeadersRow();
-        CaptureSortSpecs();
-
-        FrameView view{this, &m_rows, visible.data()};
-        ImGuiMultiSelectIO* multiSelect = nullptr;
-        if (m_selectionEnabled) {
-            m_selection.UserData = &view;
-            m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
-                const auto* v = static_cast<const FrameView*>(self->UserData);
-                return (*v->rows)[v->widget->SourceIndex(v->order[idx])].selectionId;
-            };
-            multiSelect = ImGui::BeginMultiSelect(ImGuiMultiSelectFlags_ClearOnEscape |
-                                                      ImGuiMultiSelectFlags_ClearOnClickVoid |
-                                                      ImGuiMultiSelectFlags_BoxSelect1d,
-                                                  m_selection.Size,
-                                                  static_cast<int>(visible.size()));
-            if (m_sortChanged) {
-                multiSelect->RangeSrcReset = true;
-                m_sortChanged = false;
-            }
-            m_selection.ApplyRequests(multiSelect);
-        }
-
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(visible.size()));
-        // the shift-click anchor has to stay submitted when scrolled out of view
-        if (multiSelect && multiSelect->RangeSrcItem >= 0 &&
-            multiSelect->RangeSrcItem < static_cast<ImGuiSelectionUserData>(visible.size())) {
-            clipper.IncludeItemByIndex(static_cast<int>(multiSelect->RangeSrcItem));
-        }
-        while (clipper.Step()) {
-            for (int displayIndex = clipper.DisplayStart; displayIndex < clipper.DisplayEnd; ++displayIndex) {
-                const int rowIndex = static_cast<int>(SourceIndex(visible[displayIndex]));
-                const auto& row = m_rows[rowIndex];
-                ImGui::TableNextRow();
-                for (std::size_t columnIndex = 0; columnIndex < row.columns.size(); ++columnIndex) {
-                    ImGui::TableSetColumnIndex(static_cast<int>(columnIndex));
-                    if (m_selectionEnabled && columnIndex == 0) {
-                        ImGui::SetNextItemSelectionUserData(displayIndex);
-                        const bool selected = m_selection.Contains(row.selectionId);
-                        const std::string label = "##flexrow" + std::to_string(displayIndex);
-                        ImGui::Selectable(label.c_str(), selected,
-                                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
-                        ImGui::SameLine(0.0f, 0.0f);
-                    }
-                    ImGui::TextUnformatted(row.columns[columnIndex].c_str());
-                }
-            }
-        }
-
-        if (m_selectionEnabled && multiSelect) {
-            multiSelect = ImGui::EndMultiSelect();
-            if (m_sortChanged) {
-                multiSelect->RangeSrcReset = true;
-                m_sortChanged = false;
-            }
-            m_selection.ApplyRequests(multiSelect);
-        }
-        ImGui::EndTable();
-    }
+    void Render() { m_grid.Render(m_tableId.c_str()); }
 
 private:
-    // display order of the current frame, for mapping ImGui item indices to row ids
-    struct FrameView {
-        const FlexbufferTableWidget* widget = nullptr;
-        const std::vector<Row>* rows = nullptr;
-        const int* order = nullptr;
+    // one decoded frame, in arrival order
+    class RowsSource final : public GridSource {
+    public:
+        explicit RowsSource(std::vector<Row>&& data) : rows(std::move(data)) {}
+
+        const std::vector<Row> rows;
+
+        int RowCount() const override { return static_cast<int>(rows.size()); }
+        std::uint64_t RowId(int row) const override { return rows[row].selectionId; }
+
+        std::string_view Text(int row, int col, std::string&) const override {
+            const auto& cells = rows[row].columns;
+            return col < static_cast<int>(cells.size()) ? std::string_view(cells[col]) : std::string_view();
+        }
+
+        bool Matches(int row, std::string_view filter) const override {
+            for (const auto& cell : rows[row].columns) {
+                if (cell.find(filter) != std::string::npos) return true;
+            }
+            return false;
+        }
+
+        // numbers first and by value, then text; descending reverses the whole order
+        std::function<bool(int, int)> Less(const GridSort* sorts, int count) const override {
+            if (count <= 0 || rows.empty()) return {};
+            std::vector<GridSort> specs(sorts, sorts + count);
+            for (const auto& spec : specs) {
+                if (spec.column < 0 || spec.column >= static_cast<int>(rows.front().columns.size())) return {};
+            }
+            return [this, specs](int left, int right) {
+                for (const auto& spec : specs) {
+                    const Row& lhs = rows[spec.ascending ? left : right];
+                    const Row& rhs = rows[spec.ascending ? right : left];
+                    const auto column = static_cast<std::size_t>(spec.column);
+                    const auto& a = lhs.numbers[column];
+                    const auto& b = rhs.numbers[column];
+                    if (a && b) {
+                        if (*a != *b) return *a < *b;
+                    } else if (a || b) {
+                        return a.has_value();
+                    } else if (const int order = lhs.columns[column].compare(rhs.columns[column])) {
+                        return order < 0;
+                    }
+                }
+                return false;
+            };
+        }
     };
 
-    static std::string ScalarToString(const flexbuffers::Reference& value) {
+    static std::string ScalarToString
+(const flexbuffers::Reference& value) {
         if (value.IsString()) return value.AsString().str();
         if (value.IsBool()) return value.AsBool() ? "Yes" : "No";
         if (value.IsInt()) return std::to_string(value.AsInt64());
@@ -370,51 +377,6 @@ private:
         return hash == 0 ? 1u : hash;
     }
 
-    bool RowMatches(const Row& row) const {
-        const std::string needle = m_filterBuffer;
-        for (const auto& cell : row.columns) {
-            if (cell.find(needle) != std::string::npos) return true;
-        }
-        return false;
-    }
-
-    void CaptureSortSpecs() {
-        if (auto* specs = ImGui::TableGetSortSpecs(); specs && specs->SpecsDirty) {
-            const bool sorted = specs->SpecsCount > 0;
-            const int column = sorted ? specs->Specs[0].ColumnIndex : -1;
-            const bool ascending = !sorted || specs->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
-            if (column != m_sortColumn || ascending != m_sortAscending) {
-                m_sortColumn = column;
-                m_sortAscending = ascending;
-                ApplySort();
-                m_sortChanged = true;
-            }
-            specs->SpecsDirty = false;
-        }
-    }
-
-    std::size_t SourceIndex(std::size_t displayIndex) const {
-        return m_order.empty() ? displayIndex : static_cast<std::size_t>(m_order[displayIndex]);
-    }
-
-    // frames are small and decoded on the GUI thread, so they are sorted here too
-    void ApplySort() {
-        m_order.clear();
-        if (m_sortColumn < 0 || m_sortColumn >= static_cast<int>(m_columns.size())) return;
-        const auto column = static_cast<std::size_t>(m_sortColumn);
-        // numbers first and by value, then text; descending reverses the whole order
-        const auto less = [&](const Row& lhs, const Row& rhs) {
-            const auto& a = lhs.numbers[column];
-            const auto& b = rhs.numbers[column];
-            if (a && b) return *a < *b;
-            if (a || b) return a.has_value();
-            return lhs.columns[column] < rhs.columns[column];
-        };
-        m_order = SortedOrder(m_rows.size(), [&](int l, int r) {
-            return m_sortAscending ? less(m_rows[l], m_rows[r]) : less(m_rows[r], m_rows[l]);
-        });
-    }
-
     static std::optional<long double> ScalarToNumber(const flexbuffers::Reference& value) {
         if (value.IsBool()) return value.AsBool() ? 1.0L : 0.0L;
         if (value.IsInt()) return static_cast<long double>(value.AsInt64());
@@ -427,18 +389,14 @@ private:
     }
 
     Mailbox m_mailbox;
-    std::size_t m_invalidCount = 0; // frames that failed verification
+    std::mutex m_consumerMutex; // one reader of the mailbox at a time
+    std::atomic<std::size_t> m_invalidCount{0}; // frames that failed verification
     std::vector<Column> m_columns;
-    std::vector<Row> m_rows;    // in arrival order
-    std::vector<int> m_order;   // display order; empty: arrival order
-    bool m_sortChanged = false; // the shift-click anchor is stale
     std::string m_tableId;
-    char m_filterBuffer[256] = "";
-    bool m_filterEnabled = false;
-    bool m_selectionEnabled = false;
-    ImGuiSelectionBasicStorage m_selection;
-    int m_sortColumn = -1;
-    bool m_sortAscending = true;
+    Grid m_grid;
+    // last member: its worker is joined before the grid and mailbox it uses
+    Resorter m_decoder;
 };
 
 } // namespace db
+

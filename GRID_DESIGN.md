@@ -1,6 +1,6 @@
 # Shared grid: design proposal
 
-Status: design accepted. Phase 1 is implemented (see "Phase 1 results" below).
+Status: design accepted. Phases 1 and 2 are implemented (results below).
 
 Scope: the GUI only (speed and features of the table/grid). Database work
 (`libdearsql`: engines, schema, queries) is out.
@@ -142,6 +142,23 @@ Where it differs from the proposal above:
 
 Also fixed on the way: a sort set in code before the first frame was wiped by the header,
 and `SetSort(col, ImGuiSortDirection_None)` sorted descending instead of clearing.
+
+## Phase 2 results
+
+`FlexbufferTableWidget` and `ReactiveListWidget` use the grid too.
+
+| ms | before | after |
+|---|---|---|
+| FlexBuffers: UI stall on new data, 100k rows | 14.7 | 0.16 |
+| FlexBuffers: idle frame, 100k rows | 0.077 | 0.018 |
+| Reactive: hand-over of new data, 1M rows | 322 | 13 |
+| Reactive: first load, 1M rows | 326 | 12 |
+
+- FlexBuffers frames over 256 KiB are decoded on a worker, and the table scrolls sideways.
+- Reactive rows are formatted when shown. The first filter over a data set formats every
+  row on the thread building the view: about 250 ms at 1M rows, then 15 ms per keystroke.
+  With a filter typed, each refresh pays that on the refreshing thread, as before.
+- The totals row is pinned under the table.
 
 ## To decide
 

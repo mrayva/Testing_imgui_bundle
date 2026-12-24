@@ -13,8 +13,9 @@
 #include <mutex>
 #include <type_traits>
 #include "imgui.h"
-#include "sorted_rows.h"
-#include "visible_rows.h"
+#include <array>
+#include <unordered_map>
+#include "grid/grid.h"
 
 namespace db {
 
@@ -44,7 +45,8 @@ concept ReactiveCollection = requires(const C& c) {
  *
  * Displays a ReactiveTwoFieldCollection as a 3-column table (ID, Elem1, Elem2)
  * with a totals footer row. Uses compile-time typed columns instead of type-erased
- * std::any, paired with immutable snapshots that Render() reads.
+ * std::any, drawn by the shared Grid. Rows are formatted when they are first shown or
+ * filtered, so formatters must be safe to call from several threads.
  *
  * @tparam CollectionT A type satisfying the ReactiveCollection concept
  *
@@ -60,7 +62,7 @@ concept ReactiveCollection = requires(const C& c) {
  * - Filter/search bar
  * - Scroll-to-row support
  * - Copy selection to clipboard
- * - Totals footer row (always visible, styled)
+ * - Totals row pinned under the table
  * - Customizable column headers, widths, and string formatters
  */
 template <typename CollectionT>
@@ -102,6 +104,18 @@ public:
     ReactiveListWidget() {
         static int s_counter = 0;
         m_tableId = "ReactiveList##" + std::to_string(s_counter++);
+        m_grid.flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                       ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
+                       ImGuiTableFlags_Hideable | ImGuiTableFlags_SortMulti | ImGuiTableFlags_SortTristate |
+                       ImGuiTableFlags_SizingFixedFit;
+        for (int c = 0; c < 3; ++c) {
+            m_grid.columns.push_back({m_headers[c], m_widths[c], ImGuiTableColumnFlags_None});
+        }
+        m_grid.hooks.footer = [](const GridSource& source, int col) -> std::string_view {
+            const SnapshotTotals& totals = static_cast<const RowsSource&>(source).totals;
+            return col == 0 ? std::string_view("TOTALS")
+                   : std::string_view(col == 1 ? totals.total1Str : totals.total2Str);
+        };
     }
 
     // ---- Column configuration ----
@@ -111,15 +125,18 @@ public:
         m_headers[0] = idHeader;
         m_headers[1] = elem1Header;
         m_headers[2] = elem2Header;
+        for (int c = 0; c < 3; ++c) m_grid.columns[c].header = m_headers[c];
     }
 
     void SetColumnWidths(float idWidth, float elem1Width, float elem2Width) {
         m_widths[0] = idWidth;
         m_widths[1] = elem1Width;
         m_widths[2] = elem2Width;
+        for (int c = 0; c < 3; ++c) m_grid.columns[c].width = m_widths[c];
     }
 
     // ---- String formatters ----
+
 
     void SetIdFormatter(std::function<std::string(id_type)> fn) { m_idFmt = std::move(fn); }
     void SetElem1Formatter(std::function<std::string(elem1_type)> fn) { m_elem1Fmt = std::move(fn); }
@@ -129,53 +146,68 @@ public:
 
     // ---- Feature toggles ----
 
-    void EnableFilter(bool enable = true)    { m_filterEnabled = enable; }
-    void EnableSelection(bool enable = true) { m_selectionEnabled = enable; }
-    void SetTableFlags(ImGuiTableFlags flags) { m_tableFlags = flags; }
+    void EnableFilter(bool enable = true)    { m_grid.filterEnabled = enable; }
+    void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    void SetTableFlags(ImGuiTableFlags flags) { m_grid.flags = flags; }
 
     void SetScrollFreeze(int cols, int rows) {
-        m_frozenColumns = cols;
-        m_frozenRows = rows;
+        m_grid.frozenColumns = cols;
+        m_grid.frozenRows = rows;
     }
 
     // re-sorts the rows on screen; also applies to every later Refresh()
     void SetSort(int columnIndex, ImGuiSortDirection direction) {
-        SortSpec spec;
-        spec.columnIndex = columnIndex;
-        spec.direction = direction;
-        if (StoreSortSpecs(&spec, 1)) {
-            RequestResort();
-        }
+        const GridSort sort{columnIndex, direction == ImGuiSortDirection_Ascending};
+        m_grid.SetSort(&sort, direction == ImGuiSortDirection_None ? 0 : 1);
     }
 
-    // true while a large re-sort is still running
-    bool IsSorting() const { return m_resorter.Busy(); }
+    // true while a large sort or filter is still being worked out
+    bool IsSorting() const { return m_grid.Busy(); }
 
     // ---- Callbacks ----
 
-    void SetRowColorCallback(RowColorCallback cb)       { m_rowColorCb = std::move(cb); }
-    void SetCellColorCallback(CellColorCallback cb)     { m_cellColorCb = std::move(cb); }
-    void SetContextMenuCallback(ContextMenuCallback cb) { m_contextMenuCb = std::move(cb); }
+    void SetRowColorCallback(RowColorCallback cb) {
+        m_grid.hooks.rowColor = nullptr;
+        if (cb) {
+            m_grid.hooks.rowColor = [this, cb](const GridSource& source, int row, int position) {
+                return cb(RowFor(source, row), position);
+            };
+        }
+    }
+    void SetCellColorCallback(CellColorCallback cb) {
+        m_grid.hooks.cellColor = nullptr;
+        if (cb) {
+            m_grid.hooks.cellColor = [this, cb](const GridSource& source, int row, int position, int col) {
+                return cb(RowFor(source, row), position, col);
+            };
+        }
+    }
+    void SetContextMenuCallback(ContextMenuCallback cb) {
+        m_grid.hooks.rowMenu = nullptr;
+        if (cb) {
+            m_grid.hooks.rowMenu = [this, cb](const GridSource& source, int row, int position) {
+                cb(RowFor(source, row), position);
+            };
+        }
+    }
 
     // ---- Scroll / selection ----
 
-    void ScrollToRow(int rowIndex) { m_scrollToRow = rowIndex; }
-    const ImGuiSelectionBasicStorage& GetSelection() const { return m_selection; }
-    ImGuiSelectionBasicStorage& GetSelection() { return m_selection; }
-    void ClearSelection() { m_selection.Clear(); }
+    void ScrollToRow(int rowIndex) { m_grid.scrollToRow = rowIndex; }
+    const ImGuiSelectionBasicStorage& GetSelection() const { return m_grid.selection; }
+    ImGuiSelectionBasicStorage& GetSelection() { return m_grid.selection; }
+    void ClearSelection() { m_grid.selection.Clear(); }
 
     std::vector<int> GetSelectedIndices() const {
-        const auto snapshot = CurrentSnapshot();
-        const auto& rows = snapshot->rows;
-
         std::vector<int> result;
-        if (m_selection.Size == 0) {
+        if (m_grid.selection.Size == 0) {
             return result;
         }
+        const auto view = m_grid.View();
         // one pass over the rows: searching them once per selected id is quadratic
-        for (int rowIdx = 0; rowIdx < (int)rows.size(); ++rowIdx) {
-            if (m_selection.Contains(static_cast<ImGuiID>(rows[rowIdx].id))) {
-                result.push_back(rowIdx);
+        for (int position = 0; position < view->rows(); ++position) {
+            if (m_grid.selection.Contains(static_cast<ImGuiID>(view->source->RowId(view->Row(position))))) {
+                result.push_back(position);
             }
         }
         return result;
@@ -183,15 +215,15 @@ public:
 
     // ---- Data flow ----
 
+
     /**
      * @brief Snapshot the collection and publish it.
      * Call from a background thread or before Render().
      */
     void Refresh(const CollectionT& collection) {
         std::lock_guard<std::mutex> writer(m_writeMutex);
-        auto next = std::make_shared<Snapshot>();
-        std::vector<SnapshotRow> backRows;
-        auto& backTotals = next->totals;
+        std::vector<Values> rows;
+        SnapshotTotals totals;
 
         {
         // writers of a collection that offers a read lock wait until the copy is done
@@ -203,244 +235,49 @@ public:
             }
         }();
 
-        // Iterate collection
+        rows.reserve(collection.size());
         for (auto it = collection.begin(); it != collection.end(); ++it) {
-            SnapshotRow row;
-            row.id    = it->first;
-            row.elem1 = it->second.lastElem1;
-            row.elem2 = it->second.lastElem2;
-            row.idStr    = FormatId(row.id);
-            row.elem1Str = FormatElem1(row.elem1);
-            row.elem2Str = FormatElem2(row.elem2);
-            backRows.push_back(std::move(row));
+            rows.push_back({it->first, it->second.lastElem1, it->second.lastElem2});
         }
 
-        // Snapshot totals
-        backTotals.total1    = collection.total1();
-        backTotals.total2    = collection.total2();
-        backTotals.total1Str = FormatTotal1(backTotals.total1);
-        backTotals.total2Str = FormatTotal2(backTotals.total2);
-        backTotals.count     = collection.size();
+        totals.total1 = collection.total1();
+        totals.total2 = collection.total2();
+        totals.count  = collection.size();
         }
+        totals.total1Str = FormatTotal1(totals.total1);
+        totals.total2Str = FormatTotal2(totals.total2);
 
-        next->rows.source = std::make_shared<const std::vector<SnapshotRow>>(std::move(backRows));
-        SortView(next->rows);
-        PublishSnapshot(std::move(next));
+        m_grid.SetSource(std::make_shared<const RowsSource>(*this, std::move(rows), std::move(totals)));
     }
 
     /**
      * @brief Render the table. Call every frame from the GUI thread.
-     * Draws the snapshot current when the frame starts.
+     * Draws the view current when the frame starts.
      */
-    void Render() {
-        const auto snapshot = CurrentSnapshot();
-        const auto& rows   = snapshot->rows;
-        const auto& totals = snapshot->totals;
-
-        // Filter bar
-        if (m_filterEnabled) {
-            ImGui::InputText("Filter", m_filterBuf, sizeof(m_filterBuf));
-            ImGui::SameLine();
-            if (ImGui::Button("Clear")) {
-                m_filterBuf[0] = '\0';
-            }
-        }
-
-        // Visible rows; rescanned only on a new snapshot or filter text
-        const std::string_view filter = m_filterEnabled ? std::string_view(m_filterBuf) : std::string_view();
-        m_visible.Update(snapshot, static_cast<int>(rows.size()), filter, [&](int i) {
-            const auto& r = rows[i];
-            return r.idStr.find(filter) != std::string::npos ||
-                   r.elem1Str.find(filter) != std::string::npos ||
-                   r.elem2Str.find(filter) != std::string::npos;
-        });
-
-        // Row count display
-        if (m_selectionEnabled && m_selection.Size > 0) {
-            ImGui::Text("%d rows (%d selected)", m_visible.size(), m_selection.Size);
-        } else {
-            ImGui::Text("%d rows", m_visible.size());
-        }
-
-        // Begin table
-        if (!ImGui::BeginTable(m_tableId.c_str(), 3, m_tableFlags)) return;
-
-        // Setup columns
-        for (int c = 0; c < 3; c++) {
-            ImGui::TableSetupColumn(m_headers[c].c_str(), ImGuiTableColumnFlags_None, m_widths[c]);
-        }
-        ImGui::TableSetupScrollFreeze(m_frozenColumns, m_frozenRows);
-        ImGui::TableHeadersRow();
-
-        // Capture sort spec changes
-        if (ImGuiTableSortSpecs* sortSpecs = ImGui::TableGetSortSpecs()) {
-            if (sortSpecs->SpecsDirty) {
-                SortSpec specs[kMaxSortSpecs];
-                const int count = std::min((int)sortSpecs->SpecsCount, kMaxSortSpecs);
-                for (int i = 0; i < count; i++) {
-                    specs[i].columnIndex = sortSpecs->Specs[i].ColumnIndex;
-                    specs[i].direction   = sortSpecs->Specs[i].SortDirection;
-                }
-                if (StoreSortSpecs(specs, count)) {
-                    RequestResort(); // shows from the next frame
-                }
-                sortSpecs->SpecsDirty = false;
-            }
-        }
-
-        FrameView view{&rows, &m_visible};
-
-        // Begin multi-select
-        ImGuiMultiSelectIO* msIO = nullptr;
-        if (m_selectionEnabled) {
-            ImGuiMultiSelectFlags msFlags = ImGuiMultiSelectFlags_ClearOnEscape |
-                                            ImGuiMultiSelectFlags_ClearOnClickVoid |
-                                            ImGuiMultiSelectFlags_BoxSelect1d;
-            m_selection.UserData = &view;
-            m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
-                const auto* v = static_cast<const FrameView*>(self->UserData);
-                return static_cast<ImGuiID>((*v->rows)[(*v->order)[idx]].id);
-            };
-            msIO = ImGui::BeginMultiSelect(msFlags, m_selection.Size, m_visible.size());
-            // a new sort moves rows, so the shift-click anchor index means nothing now
-            if (rows.sortGeneration != m_drawnSortGeneration) {
-                msIO->RangeSrcReset = true;
-                m_drawnSortGeneration = rows.sortGeneration;
-            }
-            m_selection.ApplyRequests(msIO);
-        }
-
-        // Clipper for virtualized rows
-        ImGuiListClipper clipper;
-        clipper.Begin(m_visible.size());
-        // the shift-click anchor has to stay submitted when scrolled out of view
-        if (msIO && msIO->RangeSrcItem >= 0 && msIO->RangeSrcItem < (ImGuiSelectionUserData)m_visible.size()) {
-            clipper.IncludeItemByIndex((int)msIO->RangeSrcItem);
-        }
-
-        if (m_scrollToRow >= 0 && m_scrollToRow < m_visible.size()) {
-            clipper.IncludeItemsByIndex(m_scrollToRow, m_scrollToRow + 1);
-            ImGui::SetScrollY(m_scrollToRow * ImGui::GetTextLineHeightWithSpacing());
-            m_scrollToRow = -1;
-        }
-
-        while (clipper.Step()) {
-            for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; idx++) {
-                int dataIdx = m_visible[idx];
-                const SnapshotRow& row = rows[dataIdx];
-
-                ImGui::TableNextRow();
-
-                // Per-row color
-                if (m_rowColorCb) {
-                    ImU32 color = m_rowColorCb(row, dataIdx);
-                    if (color != 0) {
-                        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, color);
-                    }
-                }
-
-                // Column 0: ID
-                ImGui::TableSetColumnIndex(0);
-                if (m_cellColorCb) {
-                    ImU32 cc = m_cellColorCb(row, dataIdx, 0);
-                    if (cc != 0) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, cc);
-                }
-                if (m_selectionEnabled) {
-                    ImGuiID selectionId = static_cast<ImGuiID>(row.id);
-                    ImGui::SetNextItemSelectionUserData(idx);
-                    bool selected = m_selection.Contains(selectionId);
-                    char label[64];
-                    snprintf(label, sizeof(label), "##row%d", idx);
-                    ImGui::Selectable(label, selected,
-                                      ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
-                    if (m_contextMenuCb) {
-                        char popupId[64];
-                        snprintf(popupId, sizeof(popupId), "ctx##%d", idx);
-                        if (ImGui::BeginPopupContextItem(popupId)) {
-                            m_contextMenuCb(row, dataIdx);
-                            ImGui::EndPopup();
-                        }
-                    }
-                    ImGui::SameLine(0.0f, 0.0f);
-                }
-                ImGui::TextUnformatted(row.idStr.c_str());
-
-                // Column 1: Elem1
-                ImGui::TableSetColumnIndex(1);
-                if (m_cellColorCb) {
-                    ImU32 cc = m_cellColorCb(row, dataIdx, 1);
-                    if (cc != 0) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, cc);
-                }
-                ImGui::TextUnformatted(row.elem1Str.c_str());
-
-                // Column 2: Elem2
-                ImGui::TableSetColumnIndex(2);
-                if (m_cellColorCb) {
-                    ImU32 cc = m_cellColorCb(row, dataIdx, 2);
-                    if (cc != 0) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, cc);
-                }
-                ImGui::TextUnformatted(row.elem2Str.c_str());
-
-                // Context menu for non-selection mode
-                if (!m_selectionEnabled && m_contextMenuCb) {
-                    char popupId[64];
-                    snprintf(popupId, sizeof(popupId), "ctx##%d", idx);
-                    if (ImGui::BeginPopupContextItem(popupId)) {
-                        m_contextMenuCb(row, dataIdx);
-                        ImGui::EndPopup();
-                    }
-                }
-            }
-        }
-
-        // End multi-select
-        if (m_selectionEnabled && msIO) {
-            msIO = ImGui::EndMultiSelect();
-            m_selection.ApplyRequests(msIO);
-        }
-
-        // ---- Totals footer row ----
-        ImGui::TableNextRow();
-        ImU32 totalsColor = IM_COL32(40, 60, 90, 255);
-        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, totalsColor);
-        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, totalsColor);
-
-        ImGui::TableSetColumnIndex(0);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.6f, 1.0f));
-        ImGui::TextUnformatted("TOTALS");
-
-        ImGui::TableSetColumnIndex(1);
-        ImGui::TextUnformatted(totals.total1Str.c_str());
-
-        ImGui::TableSetColumnIndex(2);
-        ImGui::TextUnformatted(totals.total2Str.c_str());
-        ImGui::PopStyleColor();
-
-        ImGui::EndTable();
-    }
+    void Render() { m_grid.Render(m_tableId.c_str()); }
 
     // ---- Utility ----
 
     void CopySelectionToClipboard() const {
-        if (!m_selectionEnabled || m_selection.Size == 0) return;
+        if (!m_grid.selectionEnabled || m_grid.selection.Size == 0) return;
 
-        const auto snapshot = CurrentSnapshot();
-        const auto& rows = snapshot->rows;
+        const auto view = m_grid.View();
 
         std::string text;
         text += m_headers[0] + '\t' + m_headers[1] + '\t' + m_headers[2] + '\n';
 
-        for (size_t i = 0; i < rows.size(); ++i) {
-            const SnapshotRow& row = rows[i];
-            if (m_selection.Contains(static_cast<ImGuiID>(row.id))) {
-                text += row.idStr + '\t' + row.elem1Str + '\t' + row.elem2Str + '\n';
-            }
+        for (int position = 0; position < view->rows(); ++position) {
+            const int row = view->Row(position);
+            if (!m_grid.selection.Contains(static_cast<ImGuiID>(view->source->RowId(row)))) continue;
+            const Values& values = static_cast<const RowsSource&>(*view->source).rows[row];
+            text += FormatId(values.id) + '\t' + FormatElem1(values.elem1) + '\t' +
+                    FormatElem2(values.elem2) + '\n';
         }
 
         ImGui::SetClipboardText(text.c_str());
     }
 
-    size_t GetRowCount() const { return CurrentSnapshot()->rows.size(); }
+    size_t GetRowCount() const { return static_cast<size_t>(m_grid.View()->rows()); }
 
 private:
     // ---- Formatting helpers ----
@@ -481,73 +318,88 @@ private:
         }
     }
 
-    // ---- Sorting ----
+    // ---- Rows ----
 
-    void SortView(RowView<SnapshotRow>& view) {
-        SortSpec specs[kMaxSortSpecs];
-        int count = 0;
-        {
-            std::lock_guard<std::mutex> lock(m_sortMutex);
-            count = std::min(m_sortSpecCount.load(std::memory_order_relaxed), kMaxSortSpecs);
-            std::copy(m_sortSpecs, m_sortSpecs + count, specs);
-            view.sortGeneration = m_sortGeneration;
+    struct Values {
+        id_type    id;
+        elem1_type elem1;
+        elem2_type elem2;
+    };
+    using Cells = std::array<std::string, 3>;
+
+    Cells Format(const Values& v) const {
+        return {FormatId(v.id), FormatElem1(v.elem1), FormatElem2(v.elem2)};
+    }
+
+    // one Refresh(): the typed values, in collection order
+    class RowsSource final : public GridSource {
+    public:
+        RowsSource(const ReactiveListWidget& owner, std::vector<Values>&& data, SnapshotTotals&& sums)
+            : rows(std::move(data)), totals(std::move(sums)), m_owner(owner) {}
+
+        const std::vector<Values> rows;
+        const SnapshotTotals totals;
+
+        int RowCount() const override { return static_cast<int>(rows.size()); }
+        std::uint64_t RowId(int row) const override { return static_cast<std::uint64_t>(rows[row].id); }
+
+        // only rows that reach the screen are formatted, and kept while they stay around
+        const Cells& Shown(int row) const {
+            if (m_shown.size() > 512) m_shown.clear();
+            auto [it, added] = m_shown.try_emplace(row);
+            if (added) it->second = m_owner.Format(rows[row]);
+            return it->second;
         }
-        view.order.clear();
-        if (count <= 0) return;
 
-        const std::vector<SnapshotRow>& rows = *view.source;
-        view.order = SortedOrder(rows.size(), [&](int l, int r) {
-            const SnapshotRow& a = rows[l];
-            const SnapshotRow& b = rows[r];
-            for (int s = 0; s < count; s++) {
-                int cmp = 0;
-                switch (specs[s].columnIndex) {
-                    case 0: cmp = CompareValues(a.id, b.id); break;
-                    case 1: cmp = CompareValues(a.elem1, b.elem1); break;
-                    case 2: cmp = CompareValues(a.elem2, b.elem2); break;
-                    default: break;
-                }
-                if (cmp != 0) return specs[s].direction == ImGuiSortDirection_Ascending ? cmp < 0 : cmp > 0;
+        std::string_view Text(int row, int col, std::string& scratch) const override {
+            scratch = Shown(row)[col];
+            return scratch;
+        }
+
+        // the first filter over these rows formats them all, on the thread building the view
+        bool Matches(int row, std::string_view filter) const override {
+            std::call_once(m_formatOnce, [this] {
+                m_text.reserve(rows.size());
+                for (const Values& v : rows) m_text.push_back(m_owner.Format(v));
+            });
+            for (const std::string& cell : m_text[row]) {
+                if (cell.find(filter) != std::string::npos) return true;
             }
             return false;
-        });
-    }
-
-    // call with m_writeMutex held: sorts the current rows with the latest specs
-    void Resort() {
-        auto next = std::make_shared<Snapshot>(*CurrentSnapshot()); // shares the rows
-        SortView(next->rows);
-        PublishSnapshot(std::move(next));
-    }
-
-    // small tables sort at once; large ones, or a busy writer, go to the worker
-    void RequestResort() {
-        if (CurrentSnapshot()->rows.size() <= Resorter::kInlineRows) {
-            std::unique_lock<std::mutex> writer(m_writeMutex, std::try_to_lock);
-            if (writer.owns_lock()) {
-                Resort();
-                return;
-            }
         }
-        m_resorter.Request([this] {
-            std::lock_guard<std::mutex> writer(m_writeMutex);
-            Resort();
-        });
-    }
 
-    // true if the specs differ from the ones stored
-    bool StoreSortSpecs(const SortSpec* specs, int count) {
-        std::lock_guard<std::mutex> lock(m_sortMutex);
-        bool same = count == m_sortSpecCount.load(std::memory_order_relaxed);
-        for (int i = 0; same && i < count; i++) {
-            same = specs[i].columnIndex == m_sortSpecs[i].columnIndex &&
-                   specs[i].direction == m_sortSpecs[i].direction;
+        std::function<bool(int, int)> Less(const GridSort* sorts, int count) const override {
+            std::vector<GridSort> specs(sorts, sorts + count);
+            return [this, specs](int left, int right) {
+                const Values& a = rows[left];
+                const Values& b = rows[right];
+                for (const auto& spec : specs) {
+                    int cmp = 0;
+                    switch (spec.column) {
+                        case 0: cmp = CompareValues(a.id, b.id); break;
+                        case 1: cmp = CompareValues(a.elem1, b.elem1); break;
+                        case 2: cmp = CompareValues(a.elem2, b.elem2); break;
+                        default: break;
+                    }
+                    if (cmp != 0) return spec.ascending ? cmp < 0 : cmp > 0;
+                }
+                return false;
+            };
         }
-        if (same) return false;
-        std::copy(specs, specs + count, m_sortSpecs);
-        m_sortSpecCount.store(count, std::memory_order_relaxed);
-        ++m_sortGeneration;
-        return true;
+
+    private:
+        const ReactiveListWidget& m_owner; // formatters; outlives the source
+        mutable std::unordered_map<int, Cells> m_shown; // UI thread only
+        mutable std::once_flag m_formatOnce;
+        mutable std::vector<Cells> m_text; // for filtering
+    };
+
+    // what the callbacks are given
+    SnapshotRow RowFor(const GridSource& source, int row) const {
+        const auto& rows = static_cast<const RowsSource&>(source);
+        const Values& v = rows.rows[row];
+        const Cells& cells = rows.Shown(row);
+        return {v.id, v.elem1, v.elem2, cells[0], cells[1], cells[2]};
     }
 
     template <typename T>
@@ -563,69 +415,12 @@ private:
 
     // ---- Members ----
 
-    // published snapshots are immutable: Render() holds its own reference
-    struct Snapshot {
-        RowView<SnapshotRow> rows;
-        SnapshotTotals totals;
-    };
-    mutable std::mutex m_snapshotMutex;
-    std::shared_ptr<const Snapshot> m_snapshot = std::make_shared<const Snapshot>();
-    std::mutex m_writeMutex;
-
-    void PublishSnapshot(std::shared_ptr<const Snapshot> next) {
-        std::lock_guard<std::mutex> lock(m_snapshotMutex);
-        m_snapshot.swap(next);
-    }
-
-    std::shared_ptr<const Snapshot> CurrentSnapshot() const {
-        std::lock_guard<std::mutex> lock(m_snapshotMutex);
-        return m_snapshot;
-    }
-
-    // display order of the current frame, for mapping ImGui item indices to row ids
-    struct FrameView {
-        const RowView<SnapshotRow>* rows = nullptr;
-        const VisibleRows* order = nullptr;
-    };
+    std::mutex m_writeMutex; // one Refresh() at a time, so an older result cannot land last
 
     // Table config
-    std::string    m_tableId;
-    std::string    m_headers[3] = {"ID", "Elem1", "Elem2"};
-    float          m_widths[3]  = {80.0f, 150.0f, 150.0f};
-    ImGuiTableFlags m_tableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-                                   ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable |
-                                   ImGuiTableFlags_Reorderable | ImGuiTableFlags_Hideable |
-                                   ImGuiTableFlags_SortMulti | ImGuiTableFlags_SortTristate |
-                                   ImGuiTableFlags_SizingFixedFit;
-
-    // Filter
-    char m_filterBuf[256] = "";
-    bool m_filterEnabled  = false;
-
-    // Sort
-    static constexpr int kMaxSortSpecs = 4;
-    mutable std::mutex m_sortMutex;
-    std::atomic<int>  m_sortSpecCount{0};
-    SortSpec          m_sortSpecs[kMaxSortSpecs];
-    std::uint64_t m_sortGeneration = 0; // guarded by m_sortMutex
-    std::uint64_t m_drawnSortGeneration = 0; // GUI thread only
-
-    // Freeze
-    int m_frozenColumns = 0;
-    int m_frozenRows    = 1;
-
-    // Selection
-    bool m_selectionEnabled = false;
-    ImGuiSelectionBasicStorage m_selection;
-    VisibleRows m_visible; // GUI thread only
-
-    // Callbacks
-    RowColorCallback    m_rowColorCb;
-    CellColorCallback   m_cellColorCb;
-    ContextMenuCallback m_contextMenuCb;
-
-    // Scroll
-    int m_scrollToRow = -1;
+    std::string m_tableId;
+    std::string m_headers[3] = {"ID", "Elem1", "Elem2"};
+    float       m_widths[3]  = {80.0f, 150.0f, 150.0f};
 
     // Formatters
     std::function<std::string(id_type)>    m_idFmt;
@@ -634,8 +429,9 @@ private:
     std::function<std::string(total1_type)> m_total1Fmt;
     std::function<std::string(total2_type)> m_total2Fmt;
 
-    // last member: its thread is joined before anything it reads is destroyed
-    Resorter m_resorter;
+    // last member: its worker is joined before anything it reads is destroyed
+    Grid m_grid;
 };
 
 } // namespace db
+

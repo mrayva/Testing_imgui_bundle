@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include "../sorted_rows.h"
 #include "grid_source.h"
@@ -58,6 +59,9 @@ public:
         std::function<ImU32(const GridSource&, int row, int position, int col)> cellColor;
         std::function<void(const GridSource&, int row, int position)> rowMenu;
         std::function<void(const std::string&)> error; // a sort or filter failed
+        std::function<void()> status; // extra text after the row count
+        // a row pinned under the table, for totals
+        std::function<std::string_view(const GridSource&, int col)> footer;
     };
 
     std::vector<GridColumn> columns;
@@ -124,12 +128,21 @@ public:
             ImGui::Text("%d rows", size);
         }
 
+        if (hooks.status) {
+            hooks.status();
+        }
+
         const int columnCount = std::min(static_cast<int>(columns.size()), kMaxColumns);
         if (columnCount < static_cast<int>(columns.size())) {
             ImGui::SameLine();
             ImGui::TextDisabled("(first %d of %d columns)", columnCount, static_cast<int>(columns.size()));
         }
-        if (columnCount == 0 || !ImGui::BeginTable(tableId, columnCount, flags)) {
+        // the footer is drawn under the scrolling area, so it stays put
+        const bool footer = hooks.footer && view->source;
+        const float footerHeight =
+            footer ? ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2 : 0.0f;
+        if (columnCount == 0 ||
+            !ImGui::BeginTable(tableId, columnCount, flags, ImVec2(0.0f, footer ? -footerHeight : 0.0f))) {
             return;
         }
 
@@ -181,10 +194,49 @@ public:
             multiSelect = ImGui::EndMultiSelect();
             selection.ApplyRequests(multiSelect);
         }
+        std::vector<FooterCell> cells;
+        ImRect bounds;
+        if (footer) {
+            const ImGuiTable* table = ImGui::GetCurrentTable();
+            bounds = table->OuterRect;
+            for (int col = 0; col < columnCount; ++col) {
+                const ImGuiTableColumn& column = table->Columns[col];
+                if (column.IsEnabled) {
+                    cells.push_back({col, column.WorkMinX, column.ClipRect.Min.x, column.ClipRect.Max.x});
+                }
+            }
+        }
         ImGui::EndTable();
+        if (footer) {
+            DrawFooter(*view->source, cells, bounds, footerHeight);
+        }
     }
 
 private:
+    struct FooterCell {
+        int column;
+        float textX, clipMin, clipMax;
+    };
+
+    // follows the columns' widths, order and horizontal scroll
+    void DrawFooter(const GridSource& source, const std::vector<FooterCell>& cells, const ImRect& table,
+                    float height) {
+        const ImVec2 min(table.Min.x, table.Max.y);
+        const ImVec2 max(table.Max.x, table.Max.y + height);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(min, max, IM_COL32(40, 60, 90, 255));
+        for (const FooterCell& cell : cells) {
+            const std::string_view text = hooks.footer(source, cell.column);
+            draw->PushClipRect({cell.clipMin, min.y}, {cell.clipMax, max.y}, true);
+            draw->AddText({cell.textX, min.y + ImGui::GetStyle().CellPadding.y},
+                          IM_COL32(255, 255, 153, 255), text.data(), text.data() + text.size());
+            draw->PopClipRect();
+        }
+        // take the space, so what follows starts below the footer
+        ImGui::SetCursorScreenPos(min);
+        ImGui::Dummy(ImVec2(max.x - min.x, height));
+    }
+
     void RenderRow(const GridView& view, int idx, int columnCount) {
         const GridSource& source = *view.source;
         const int position = view.Position(idx);

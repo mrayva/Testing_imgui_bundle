@@ -4,7 +4,7 @@ Scope: all first-party code (widgets, models, NATS clients, `main.cpp`, build, C
 The WASM build was not tried. "Reproduced" means a small program showed the failure;
 everything else comes from reading the code.
 
-**Fixed: 1–5, 7, 8.** The FlexBuffers mailbox races in 10 are fixed too.
+**Fixed: 1–5, 7, 8, 9, 15.** The FlexBuffers mailbox races in 10 are fixed too.
 Everything else, and all the performance items, are still open.
 
 ## Bugs, by severity
@@ -35,9 +35,8 @@ Everything else, and all the performance items, are still open.
 - Fixed: "Update Rows" ran one unindexed `UPDATE` per row, outside a transaction, on the UI
   thread. `foo(id)` is indexed, the update is one transaction (`database/foo_updates.h`) and
   it runs on a worker (not on the web, which has none).
-- `FlexbufferTableWidget` allocates an O(rows) index vector and rescans for its filter
-  every frame. (Fixed in the other two widgets, as is their O(selected × rows)
-  selection lookup.)
+- Fixed: the table widgets rebuilt an index list and rescanned for the filter every frame, and
+  looked up selections in O(selected × rows). All three now share `database/grid/`.
 - Each refresh rebuilds and re-formats every row, even when nothing changed.
 - `BuildAsyncRows` keeps scanning after `limit` is reached.
 - The NATS log and incoming queue grow without bound; the log draws every line.
