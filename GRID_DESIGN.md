@@ -287,6 +287,15 @@ After DearSQL's table and its value panel.
 
 The multi-index table in the demo shows both.
 
+## Date and time pickers, link markers
+
+- `GridColumn::date` and `::time` pick the editor: a calendar, hour, minute and second lists, or
+  both. A date alone is saved by clicking its day; with a time there is Save (or Enter) and
+  Cancel. Now, Today, Tomorrow and Yesterday go by local time. Fractions, zones, the `T`
+  separator and missing seconds are written back as they were.
+- A column with `linkTo` has a small arrow in its header ("References ...") and its values are
+  in the link colour, after DearSQL's foreign keys.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

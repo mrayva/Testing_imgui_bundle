@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -25,17 +26,26 @@ public:
         m_orders.AddColumn("Order", 90.0f);
         m_orders.AddColumn("Customer", 110.0f);
         m_orders.Column(1).linkTo = "customers";
+        m_orders.AddColumn("Placed", 170.0f);
+        m_orders.Column(2).date = m_orders.Column(2).time = true;
+        m_orders.Column(0).readOnly = m_orders.Column(1).readOnly = true;
+        m_orders.SetEditCallback([this](const std::vector<CellEdit>& edits) -> std::string {
+            for (const CellEdit& edit : edits) m_placed[edit.rowId - 5000] = edit.value;
+            ShowOrders();
+            return {};
+        });
         for (std::size_t column = 0; column < 2; ++column) {
             m_orders.SetColumnTypedExtractor(column, [column](const AsyncTableWidget::Row& row) -> std::any {
                 return std::stoi(row.columns[column]);
             });
         }
-        std::vector<AsyncTableWidget::Row> orders;
         for (int i = 0; i < 20; ++i) {
-            orders.push_back({{std::to_string(5000 + i), std::to_string(101 + (i * 5) % 8)}});
-            orders.back().selectionId = 5000 + i;
+            char placed[40];
+            std::snprintf(placed, sizeof(placed), "2026-%02d-%02d %02d:%02d", 1 + i % 12, 1 + (i * 7) % 28,
+                          8 + i % 10, (i * 13) % 60);
+            m_placed.emplace_back(placed);
         }
-        m_orders.SetData(std::move(orders));
+        ShowOrders();
         m_orders.SetLinkCallback([this](const CellLink& link) {
             m_serverCustomers.ClearValueFilters();
             m_serverCustomers.AddValueFilter({0, link.value, false, link.value});
@@ -50,7 +60,7 @@ public:
 
     void Render() {
         const float height = ImGui::GetTextLineHeightWithSpacing() * 12;
-        ImGui::TextUnformatted("Orders: the arrow on a customer number goes to that customer.");
+        ImGui::TextUnformatted("Orders: the arrow on a customer number goes to that customer; Enter on a time edits it.");
         if (ImGui::BeginChild("orders", ImVec2(0, height))) m_orders.Render();
         ImGui::EndChild();
         ImGui::TextUnformatted("Customers: sorted, filtered and paged at the source (filter applies on Enter).");
@@ -66,6 +76,15 @@ private:
             return column == 0 ? std::to_string(id) : column == 1 ? name : city;
         }
     };
+
+    void ShowOrders() {
+        std::vector<AsyncTableWidget::Row> orders;
+        for (int i = 0; i < static_cast<int>(m_placed.size()); ++i) {
+            orders.push_back({{std::to_string(5000 + i), std::to_string(101 + (i * 5) % 8), m_placed[i]}});
+            orders.back().selectionId = 5000 + i;
+        }
+        m_orders.SetData(std::move(orders));
+    }
 
     // what would be a WHERE, an ORDER BY and a LIMIT
     void Answer(const GridQuery& query) {
@@ -99,6 +118,7 @@ private:
     }
 
     std::vector<Customer> m_customers;
+    std::vector<std::string> m_placed; // by order, from 5000
     AsyncTableWidget m_orders, m_serverCustomers; // destroyed first: they call back into us
 };
 

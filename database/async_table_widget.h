@@ -435,7 +435,7 @@ public:
     // the current cell's whole value, to read or edit; put it where you like
     void RenderInspector() { m_grid.RenderInspector(); }
 
-    // read-only, nullable, date, boolean or a list of choices
+    // read-only, nullable, date and/or time, boolean or a list of choices
     GridColumn& Column(size_t index) { return m_grid.columns.at(index); }
 
     // a frozen column of row numbers; click one to select its row
