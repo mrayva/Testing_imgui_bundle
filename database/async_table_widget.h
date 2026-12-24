@@ -13,6 +13,7 @@
 #include <iostream>
 #include <mutex>
 #include "imgui.h"
+#include "sorted_rows.h"
 #include "visible_rows.h"
 
 namespace db {
@@ -179,16 +180,16 @@ public:
     };
 
 private:
-    // published rows are immutable: Render() holds its own reference, so any
-    // number of refreshes can happen while a frame is being drawn
-    using RowsPtr = std::shared_ptr<const std::vector<Row>>;
+    // published views are immutable: Render() holds its own reference, so any
+    // number of refreshes or sorts can happen while a frame is being drawn
+    using RowsPtr = std::shared_ptr<const RowView<Row>>;
     mutable std::mutex m_snapshotMutex;
-    RowsPtr m_snapshot = std::make_shared<const std::vector<Row>>();
+    RowsPtr m_snapshot = std::make_shared<const RowView<Row>>();
     std::mutex m_writeMutex; // one writer at a time, so an older result cannot land last
 
     // display order of the current frame, for mapping ImGui item indices to row ids
     struct FrameView {
-        const std::vector<Row>* rows = nullptr;
+        const RowView<Row>* rows = nullptr;
         const VisibleRows* order = nullptr;
     };
 
@@ -197,10 +198,110 @@ private:
         return m_snapshot;
     }
 
-    void Publish(std::vector<Row>&& rows) {
-        RowsPtr next = std::make_shared<const std::vector<Row>>(std::move(rows));
+    void PublishView(RowsPtr next) {
         std::lock_guard<std::mutex> lock(m_snapshotMutex);
         m_snapshot.swap(next);
+    }
+
+    // call with m_writeMutex held
+    void Publish(std::shared_ptr<const std::vector<Row>> source) {
+        auto next = std::make_shared<RowView<Row>>();
+        next->source = std::move(source);
+        SortView(*next);
+        PublishView(std::move(next));
+    }
+
+    void Publish(std::vector<Row>&& rows) {
+        Publish(std::make_shared<const std::vector<Row>>(std::move(rows)));
+    }
+
+    // a sort that fails leaves the rows in source order
+    void SortView(RowView<Row>& view) {
+        SortSpec specs[kMaxSortSpecs];
+        int count = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_sortMutex);
+            count = std::min(m_sortSpecCount.load(std::memory_order_relaxed), kMaxSortSpecs);
+            std::copy(m_sortSpecs, m_sortSpecs + count, specs);
+            view.sortGeneration = m_sortGeneration;
+        }
+        view.order.clear();
+        if (count <= 0) {
+            return;
+        }
+        for (int s = 0; s < count; s++) {
+            const int col = specs[s].columnIndex;
+            if (col < 0 || col >= (int)m_columns.size()) {
+                return;
+            }
+            if (!m_columns[col].typedExtractor) {
+                std::cerr << "ERROR: Column '" << m_columns[col].header
+                          << "' is sortable but has no typedExtractor. Skipping sort.\n";
+                return;
+            }
+        }
+
+        try {
+            // each key is extracted once, not on every comparison
+            const std::vector<Row>& rows = *view.source;
+            std::vector<std::any> keys[kMaxSortSpecs];
+            for (int s = 0; s < count; s++) {
+                keys[s].reserve(rows.size());
+                for (const Row& row : rows) {
+                    keys[s].push_back(m_columns[specs[s].columnIndex].typedExtractor(row));
+                }
+            }
+            view.order = SortedOrder(rows.size(), [&](int a, int b) {
+                for (int s = 0; s < count; s++) {
+                    const int cmp = CompareTypedValues(keys[s][a], keys[s][b]);
+                    if (cmp != 0) {
+                        return specs[s].direction == ImGuiSortDirection_Ascending ? cmp < 0 : cmp > 0;
+                    }
+                }
+                return false; // equal across all sort specs
+            });
+        } catch (const std::exception& e) {
+            view.order.clear();
+            ReportRefreshError(e.what());
+        } catch (...) {
+            view.order.clear();
+            ReportRefreshError("unknown sort failure");
+        }
+    }
+
+    // call with m_writeMutex held: sorts the current rows with the latest specs
+    void Resort() { Publish(Snapshot()->source); }
+
+    // small tables sort at once; large ones, or a busy writer, go to the worker
+    void RequestResort() {
+        if (Snapshot()->size() <= Resorter::kInlineRows) {
+            std::unique_lock<std::mutex> writer(m_writeMutex, std::try_to_lock);
+            if (writer.owns_lock()) {
+                Resort();
+                return;
+            }
+        }
+        m_resorter.Request([this] {
+            std::lock_guard<std::mutex> writer(m_writeMutex);
+            Resort();
+        });
+    }
+
+    // true if the specs differ from the ones stored
+    bool StoreSortSpecs(const SortSpec* specs, int count) {
+        std::lock_guard<std::mutex> lock(m_sortMutex);
+        bool same = count == m_sortSpecCount.load(std::memory_order_relaxed);
+        for (int i = 0; same && i < count; i++) {
+            same = specs[i].columnIndex == m_sortSpecs[i].columnIndex &&
+                   specs[i].direction == m_sortSpecs[i].direction;
+        }
+        if (same) {
+            return false;
+        }
+        std::copy(specs, specs + count, m_sortSpecs);
+        m_sortSpecCount.store(count, std::memory_order_relaxed);
+        ++m_sortGeneration;
+        return true;
     }
 
     // Column definitions
@@ -226,7 +327,8 @@ private:
     mutable std::mutex m_sortMutex;
     std::atomic<int> m_sortSpecCount{0};
     SortSpec m_sortSpecs[kMaxSortSpecs]; // Written by GUI thread, read by background thread
-    std::atomic<bool> m_sortSpecsDirty{false}; // Signal that specs changed
+    std::uint64_t m_sortGeneration = 0; // guarded by m_sortMutex
+    std::uint64_t m_drawnSortGeneration = 0; // GUI thread only
 
     // Frozen rows/columns
     int m_frozenColumns = 0;
@@ -385,7 +487,7 @@ public:
         }
         // one pass over the rows: searching them once per selected id is quadratic
         for (int rowIndex = 0; rowIndex < static_cast<int>(rows.size()); ++rowIndex) {
-            if (m_selection.Contains(SelectionIdForRow(rows[rowIndex], static_cast<size_t>(rowIndex)))) {
+            if (m_selection.Contains(SelectionIdForRow(rows[rowIndex], static_cast<size_t>(rows.SourceIndex(rowIndex))))) {
                 result.push_back(rowIndex);
             }
         }
@@ -400,7 +502,7 @@ public:
      */
     void Render() {
         const RowsPtr snapshot = Snapshot();
-        const std::vector<Row>& rows = *snapshot;
+        const RowView<Row>& rows = *snapshot;
 
         // Optional filter bar
         if (m_filterEnabled) {
@@ -444,17 +546,15 @@ public:
             // Check for sorting changes (supports multi-column sort)
             if (ImGuiTableSortSpecs* sortSpecs = ImGui::TableGetSortSpecs()) {
                 if (sortSpecs->SpecsDirty) {
-                    int count = std::min((int)sortSpecs->SpecsCount, kMaxSortSpecs);
-                    {
-                        std::lock_guard<std::mutex> lock(m_sortMutex);
-                        for (int i = 0; i < count; i++) {
-                            m_sortSpecs[i].columnIndex = sortSpecs->Specs[i].ColumnIndex;
-                            m_sortSpecs[i].direction = sortSpecs->Specs[i].SortDirection;
-                        }
-                        m_sortSpecCount.store(count, std::memory_order_relaxed);
+                    SortSpec specs[kMaxSortSpecs];
+                    const int count = std::min((int)sortSpecs->SpecsCount, kMaxSortSpecs);
+                    for (int i = 0; i < count; i++) {
+                        specs[i].columnIndex = sortSpecs->Specs[i].ColumnIndex;
+                        specs[i].direction = sortSpecs->Specs[i].SortDirection;
                     }
-                    m_sortSpecsDirty.store(true, std::memory_order_release);
-
+                    if (StoreSortSpecs(specs, count)) {
+                        RequestResort(); // shows from the next frame
+                    }
                     sortSpecs->SpecsDirty = false;
                 }
             }
@@ -471,9 +571,14 @@ public:
                 m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
                     const auto* v = static_cast<const FrameView*>(self->UserData);
                     const int row = (*v->order)[idx];
-                    return SelectionIdForRow((*v->rows)[row], static_cast<size_t>(row));
+                    return SelectionIdForRow((*v->rows)[row], static_cast<size_t>(v->rows->SourceIndex(row)));
                 };
                 msIO = ImGui::BeginMultiSelect(msFlags, m_selection.Size, m_visible.size());
+                // a new sort moves rows, so the shift-click anchor index means nothing now
+                if (rows.sortGeneration != m_drawnSortGeneration) {
+                    msIO->RangeSrcReset = true;
+                    m_drawnSortGeneration = rows.sortGeneration;
+                }
                 m_selection.ApplyRequests(msIO);
             }
 
@@ -521,7 +626,7 @@ public:
 
                         // Selection: render selectable in first column
                         if (m_selectionEnabled && col == 0) {
-                            const ImGuiID selectionId = SelectionIdForRow(rowData, static_cast<size_t>(dataIdx));
+                            const ImGuiID selectionId = SelectionIdForRow(rowData, static_cast<size_t>(rows.SourceIndex(dataIdx)));
                             ImGui::SetNextItemSelectionUserData(idx);
                             bool isSelected = m_selection.Contains(selectionId);
 
@@ -609,7 +714,7 @@ public:
      *
      * Concurrent callers are serialised.
      *
-     * Sorting is applied here (not in Render) to keep Render cheap.
+     * The current sort is applied as the rows are published.
      */
     void Refresh() {
         try {
@@ -630,54 +735,9 @@ private:
         std::lock_guard<std::mutex> writer(m_writeMutex);
         std::vector<Row> rows;
         m_refreshCallback(rows); // the DB query happens here
-
-        // Apply multi-column sorting if requested
-        int specCount = 0;
-        SortSpec specs[kMaxSortSpecs];
-        {
-            std::lock_guard<std::mutex> lock(m_sortMutex);
-            specCount = std::min(m_sortSpecCount.load(std::memory_order_relaxed), kMaxSortSpecs);
-            for (int i = 0; i < specCount; i++) {
-                specs[i] = m_sortSpecs[i];
-            }
-        }
-        if (specCount > 0) {
-            // Validate all sort specs have typed extractors
-            bool canSort = true;
-            for (int i = 0; i < specCount; i++) {
-                int colIdx = specs[i].columnIndex;
-                if (colIdx < 0 || colIdx >= (int)m_columns.size() || !m_columns[colIdx].typedExtractor) {
-                    if (colIdx >= 0 && colIdx < (int)m_columns.size()) {
-                        std::cerr << "ERROR: Column '" << m_columns[colIdx].header
-                                  << "' is sortable but has no typedExtractor. Skipping sort.\n";
-                    }
-                    canSort = false;
-                    break;
-                }
-            }
-
-            if (canSort) {
-                std::stable_sort(rows.begin(), rows.end(),
-                                 [this, &specs, specCount](const Row& a, const Row& b) {
-                    for (int s = 0; s < specCount; s++) {
-                        int colIdx = specs[s].columnIndex;
-                        bool ascending = (specs[s].direction == ImGuiSortDirection_Ascending);
-                        const auto& colCfg = m_columns[colIdx];
-
-                        int cmp = CompareTypedValues(colCfg.typedExtractor(a), colCfg.typedExtractor(b));
-                        if (cmp != 0) {
-                            return ascending ? (cmp < 0) : (cmp > 0);
-                        }
-                    }
-                    return false; // Equal across all sort specs
-                });
-            }
-
-            m_sortSpecsDirty.store(false, std::memory_order_relaxed);
-        }
-
-        Publish(std::move(rows));
+        Publish(std::move(rows)); // sorted as the header currently asks
     }
+
 
     void ReportRefreshError(const std::string& message) noexcept {
         std::cerr << "AsyncTableWidget refresh failed: " << message << '\n';
@@ -710,7 +770,7 @@ public:
      */
     void Clear() {
         std::lock_guard<std::mutex> writer(m_writeMutex);
-        Publish({});
+        Publish(std::vector<Row>{});
     }
 
     // ==================== Advanced Features Helpers ====================
@@ -837,17 +897,19 @@ public:
     }
 
     /**
-     * @brief Programmatically set sort (will apply on next Refresh)
+     * @brief Programmatically set the sort and re-sort the current rows
      */
     void SetSort(int column, ImGuiSortDirection direction) {
-        {
-            std::lock_guard<std::mutex> lock(m_sortMutex);
-            m_sortSpecs[0].columnIndex = column;
-            m_sortSpecs[0].direction = direction;
-            m_sortSpecCount.store(1, std::memory_order_relaxed);
+        SortSpec spec;
+        spec.columnIndex = column;
+        spec.direction = direction;
+        if (StoreSortSpecs(&spec, 1)) {
+            RequestResort();
         }
-        m_sortSpecsDirty.store(true, std::memory_order_release);
     }
+
+    // true while a large re-sort is still running
+    bool IsSorting() const { return m_resorter.Busy(); }
 
     /**
      * @brief Copy selected rows to clipboard as tab-separated text
@@ -856,7 +918,7 @@ public:
         if (!m_selectionEnabled || m_selection.Size == 0) return;
 
         const RowsPtr snapshot = Snapshot();
-        const std::vector<Row>& rows = *snapshot;
+        const RowView<Row>& rows = *snapshot;
 
         std::string text;
 
@@ -870,7 +932,7 @@ public:
         // Data rows, in table data order
         for (size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
             const Row& row = rows[rowIndex];
-            if (!m_selection.Contains(SelectionIdForRow(row, rowIndex))) continue;
+            if (!m_selection.Contains(SelectionIdForRow(row, static_cast<size_t>(rows.SourceIndex(rowIndex))))) continue;
             for (size_t c = 0; c < row.columns.size(); c++) {
                 if (c > 0) text += '\t';
                 text += row.columns[c];
@@ -935,6 +997,9 @@ private:
         std::cerr << "WARNING: Unknown type in typedExtractor, cannot sort.\n";
         return 0;
     }
+
+    // last member: its thread is joined before anything it reads is destroyed
+    Resorter m_resorter;
 };
 
 } // namespace db

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +17,7 @@
 #include <flatbuffers/flexbuffers.h>
 
 #include "imgui.h"
+#include "sorted_rows.h"
 
 namespace db {
 
@@ -159,6 +161,7 @@ public:
 
     struct Row {
         std::vector<std::string> columns;
+        std::vector<std::optional<long double>> numbers; // set for numeric and bool cells
         ImGuiID selectionId = 0;
     };
 
@@ -203,6 +206,7 @@ public:
         const auto rowsRef = root.AsMap()["rows"];
         if (!rowsRef.IsVector()) {
             m_rows.clear();
+            m_order.clear();
             return;
         }
 
@@ -219,19 +223,24 @@ public:
             Row row;
             row.columns.reserve(m_columns.size());
             for (const auto& column : m_columns) {
-                row.columns.push_back(ScalarToString(map[column.key.c_str()]));
+                const auto value = map[column.key.c_str()];
+                row.columns.push_back(ScalarToString(value));
+                row.numbers.push_back(ScalarToNumber(value));
             }
             row.selectionId = SelectionId(map["id"], rowIndex);
             decoded.push_back(std::move(row));
         }
 
-        ApplySort(decoded);
         m_rows = std::move(decoded);
+        ApplySort();
     }
 
     std::size_t GetRowCount() const { return m_rows.size(); }
     std::size_t MissedCount() const { return m_mailbox.MissedCount() + m_invalidCount; }
-    const std::string& GetCell(std::size_t row, std::size_t column) const { return m_rows.at(row).columns.at(column); }
+    // row is a display position: sorting changes which row that is
+    const std::string& GetCell(std::size_t row, std::size_t column) const {
+        return m_rows.at(SourceIndex(row)).columns.at(column);
+    }
 
     void Render() {
         if (m_filterEnabled) {
@@ -245,7 +254,7 @@ public:
         std::vector<int> visible;
         visible.reserve(m_rows.size());
         for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
-            if (!m_filterEnabled || m_filterBuffer[0] == '\0' || RowMatches(m_rows[i])) {
+            if (!m_filterEnabled || m_filterBuffer[0] == '\0' || RowMatches(m_rows[SourceIndex(i)])) {
                 visible.push_back(i);
             }
         }
@@ -258,7 +267,7 @@ public:
 
         if (!ImGui::BeginTable(m_tableId.c_str(), static_cast<int>(m_columns.size()),
                                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-                                   ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable |
+                                   ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate | ImGuiTableFlags_Resizable |
                                    ImGuiTableFlags_SizingFixedFit)) {
             return;
         }
@@ -270,19 +279,23 @@ public:
         ImGui::TableHeadersRow();
         CaptureSortSpecs();
 
-        FrameView view{&m_rows, visible.data()};
+        FrameView view{this, &m_rows, visible.data()};
         ImGuiMultiSelectIO* multiSelect = nullptr;
         if (m_selectionEnabled) {
             m_selection.UserData = &view;
             m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
                 const auto* v = static_cast<const FrameView*>(self->UserData);
-                return (*v->rows)[v->order[idx]].selectionId;
+                return (*v->rows)[v->widget->SourceIndex(v->order[idx])].selectionId;
             };
             multiSelect = ImGui::BeginMultiSelect(ImGuiMultiSelectFlags_ClearOnEscape |
                                                       ImGuiMultiSelectFlags_ClearOnClickVoid |
                                                       ImGuiMultiSelectFlags_BoxSelect1d,
                                                   m_selection.Size,
                                                   static_cast<int>(visible.size()));
+            if (m_sortChanged) {
+                multiSelect->RangeSrcReset = true;
+                m_sortChanged = false;
+            }
             m_selection.ApplyRequests(multiSelect);
         }
 
@@ -295,7 +308,7 @@ public:
         }
         while (clipper.Step()) {
             for (int displayIndex = clipper.DisplayStart; displayIndex < clipper.DisplayEnd; ++displayIndex) {
-                const int rowIndex = visible[displayIndex];
+                const int rowIndex = static_cast<int>(SourceIndex(visible[displayIndex]));
                 const auto& row = m_rows[rowIndex];
                 ImGui::TableNextRow();
                 for (std::size_t columnIndex = 0; columnIndex < row.columns.size(); ++columnIndex) {
@@ -315,6 +328,10 @@ public:
 
         if (m_selectionEnabled && multiSelect) {
             multiSelect = ImGui::EndMultiSelect();
+            if (m_sortChanged) {
+                multiSelect->RangeSrcReset = true;
+                m_sortChanged = false;
+            }
             m_selection.ApplyRequests(multiSelect);
         }
         ImGui::EndTable();
@@ -323,6 +340,7 @@ public:
 private:
     // display order of the current frame, for mapping ImGui item indices to row ids
     struct FrameView {
+        const FlexbufferTableWidget* widget = nullptr;
         const std::vector<Row>* rows = nullptr;
         const int* order = nullptr;
     };
@@ -361,26 +379,59 @@ private:
     }
 
     void CaptureSortSpecs() {
-        if (auto* specs = ImGui::TableGetSortSpecs(); specs && specs->SpecsDirty && specs->SpecsCount > 0) {
-            m_sortColumn = specs->Specs[0].ColumnIndex;
-            m_sortAscending = specs->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+        if (auto* specs = ImGui::TableGetSortSpecs(); specs && specs->SpecsDirty) {
+            const bool sorted = specs->SpecsCount > 0;
+            const int column = sorted ? specs->Specs[0].ColumnIndex : -1;
+            const bool ascending = !sorted || specs->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+            if (column != m_sortColumn || ascending != m_sortAscending) {
+                m_sortColumn = column;
+                m_sortAscending = ascending;
+                ApplySort();
+                m_sortChanged = true;
+            }
             specs->SpecsDirty = false;
         }
     }
 
-    void ApplySort(std::vector<Row>& rows) const {
+    std::size_t SourceIndex(std::size_t displayIndex) const {
+        return m_order.empty() ? displayIndex : static_cast<std::size_t>(m_order[displayIndex]);
+    }
+
+    // frames are small and decoded on the GUI thread, so they are sorted here too
+    void ApplySort() {
+        m_order.clear();
         if (m_sortColumn < 0 || m_sortColumn >= static_cast<int>(m_columns.size())) return;
-        std::stable_sort(rows.begin(), rows.end(), [&](const Row& lhs, const Row& rhs) {
-            const auto& left = lhs.columns[static_cast<std::size_t>(m_sortColumn)];
-            const auto& right = rhs.columns[static_cast<std::size_t>(m_sortColumn)];
-            return m_sortAscending ? left < right : left > right;
+        const auto column = static_cast<std::size_t>(m_sortColumn);
+        // numbers first and by value, then text; descending reverses the whole order
+        const auto less = [&](const Row& lhs, const Row& rhs) {
+            const auto& a = lhs.numbers[column];
+            const auto& b = rhs.numbers[column];
+            if (a && b) return *a < *b;
+            if (a || b) return a.has_value();
+            return lhs.columns[column] < rhs.columns[column];
+        };
+        m_order = SortedOrder(m_rows.size(), [&](int l, int r) {
+            return m_sortAscending ? less(m_rows[l], m_rows[r]) : less(m_rows[r], m_rows[l]);
         });
+    }
+
+    static std::optional<long double> ScalarToNumber(const flexbuffers::Reference& value) {
+        if (value.IsBool()) return value.AsBool() ? 1.0L : 0.0L;
+        if (value.IsInt()) return static_cast<long double>(value.AsInt64());
+        if (value.IsUInt()) return static_cast<long double>(value.AsUInt64());
+        if (value.IsFloat()) {
+            const double number = value.AsDouble();
+            if (number == number) return number; // NaN would break the ordering
+        }
+        return std::nullopt;
     }
 
     Mailbox m_mailbox;
     std::size_t m_invalidCount = 0; // frames that failed verification
     std::vector<Column> m_columns;
-    std::vector<Row> m_rows;
+    std::vector<Row> m_rows;    // in arrival order
+    std::vector<int> m_order;   // display order; empty: arrival order
+    bool m_sortChanged = false; // the shift-click anchor is stale
     std::string m_tableId;
     char m_filterBuffer[256] = "";
     bool m_filterEnabled = false;

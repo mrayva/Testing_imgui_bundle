@@ -4,7 +4,7 @@ Scope: all first-party code (widgets, models, NATS clients, `main.cpp`, build, C
 The WASM build was not tried. "Reproduced" means a small program showed the failure;
 everything else comes from reading the code.
 
-**Fixed: 1–5.** The FlexBuffers mailbox races in 10 are fixed too.
+**Fixed: 1–5, 7, 8.** The FlexBuffers mailbox races in 10 are fixed too.
 Everything else, and all the performance items, are still open.
 
 ## Bugs, by severity
@@ -32,7 +32,6 @@ Everything else, and all the performance items, are still open.
 - `Disconnect()` joins the connect thread on the UI thread: up to the 5 s timeout frozen.
 - "Update Rows" runs one unindexed `UPDATE` per row, outside a transaction, on the UI
   thread: quadratic, 10 000 rows is about 10^8 row visits.
-- Sorting `AsyncTableWidget` builds a `std::any` (copying strings) twice per comparison.
 - `FlexbufferTableWidget` allocates an O(rows) index vector and rescans for its filter
   every frame. (Fixed in the other two widgets, as is their O(selected × rows)
   selection lookup.)
@@ -90,3 +89,11 @@ measured yet.
 
 Tests: `multi_select_test`, `market_data_range_test`, `table_refresh_race_test`, and a
 junk/damaged-payload section in `flexbuffer_table_widget_test`. All fail on the old code.
+
+## Fixes for 7 and 8
+
+Rows stay in arrival order and sorting produces a separate order (`database/sorted_rows.h`),
+so a header click applies to the rows on screen and clearing it restores the order. Tables
+over 20 000 rows sort on a worker thread (not on the web, which has none). Sort keys are
+extracted once per sort. FlexBuffers cells compare numerically when the value is a number.
+Test: `sort_test`.
