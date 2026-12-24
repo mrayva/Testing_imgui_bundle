@@ -808,7 +808,7 @@ int main(int, char**) {
     g_asyncTable->AddColumn("Name", 200.0f);
     g_asyncTable->AddColumn("Has Fun", 100.0f);
     g_asyncTable->EnableFilter(true);
-    g_asyncTable->EnableSelection(true);
+    g_asyncTable->EnableCellSelection(true);
 
     // Set refresh callback (Uses sqlpp23 directly with type erasure!)
     // Define a simple struct to hold typed data
@@ -839,7 +839,7 @@ int main(int, char**) {
                 {std::to_string(id), name, hasFun ? "Yes" : "No"}, // columns
                 typedData                                          // userData - MANDATORY!
             };
-            row.selectionId = static_cast<ImGuiID>(id);
+            row.selectionId = static_cast<std::uint64_t>(id);
             rows.push_back(std::move(row));
         }
     });
@@ -906,7 +906,7 @@ int main(int, char**) {
     g_flexbufferTable->AddColumn("venue", "Venue", 100.0f);
     g_flexbufferTable->AddColumn("price", "Price", 100.0f);
     g_flexbufferTable->EnableFilter(true);
-    g_flexbufferTable->EnableSelection(true);
+    g_flexbufferTable->EnableCellSelection(true);
 #ifdef KITCHEN_SINK_WITH_NATS_ASIO
     g_natsAsioFlexbuffer = std::make_unique<db::NatsAsioFlexbufferTransport>(*g_flexbufferTable);
 #endif
@@ -942,7 +942,7 @@ int main(int, char**) {
     g_reactiveList->SetColumnHeaders("ID", "Price", "Quantity");
     g_reactiveList->SetColumnWidths(60.0f, 120.0f, 120.0f);
     g_reactiveList->EnableFilter(true);
-    g_reactiveList->EnableSelection(true);
+    g_reactiveList->EnableCellSelection(true);
     g_reactiveList->SetElem1Formatter([](double v) {
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(2) << v;

@@ -148,6 +148,8 @@ public:
 
     void EnableFilter(bool enable = true)    { m_grid.filterEnabled = enable; }
     void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    // cells and ranges with spreadsheet keys and copy, instead of whole rows
+    void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
     void SetTableFlags(ImGuiTableFlags flags) { m_grid.flags = flags; }
 
     void SetScrollFreeze(int cols, int rows) {
@@ -194,8 +196,8 @@ public:
     // ---- Scroll / selection ----
 
     void ScrollToRow(int rowIndex) { m_grid.scrollToRow = rowIndex; }
-    const ImGuiSelectionBasicStorage& GetSelection() const { return m_grid.selection; }
-    ImGuiSelectionBasicStorage& GetSelection() { return m_grid.selection; }
+    const GridSelection& GetSelection() const { return m_grid.selection; }
+    GridSelection& GetSelection() { return m_grid.selection; }
     void ClearSelection() { m_grid.selection.Clear(); }
 
     std::vector<int> GetSelectedIndices() const {
@@ -206,7 +208,7 @@ public:
         const auto view = m_grid.View();
         // one pass over the rows: searching them once per selected id is quadratic
         for (int position = 0; position < view->rows(); ++position) {
-            if (m_grid.selection.Contains(static_cast<ImGuiID>(view->source->RowId(view->Row(position))))) {
+            if (m_grid.selection.Contains(static_cast<std::uint64_t>(view->source->RowId(view->Row(position))))) {
                 result.push_back(position);
             }
         }
@@ -268,7 +270,7 @@ public:
 
         for (int position = 0; position < view->rows(); ++position) {
             const int row = view->Row(position);
-            if (!m_grid.selection.Contains(static_cast<ImGuiID>(view->source->RowId(row)))) continue;
+            if (!m_grid.selection.Contains(static_cast<std::uint64_t>(view->source->RowId(row)))) continue;
             const Values& values = static_cast<const RowsSource&>(*view->source).rows[row];
             text += FormatId(values.id) + '\t' + FormatElem1(values.elem1) + '\t' +
                     FormatElem2(values.elem2) + '\n';

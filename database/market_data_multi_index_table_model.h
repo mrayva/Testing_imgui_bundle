@@ -200,7 +200,7 @@ public:
                                                           entry.venue,
                                                           entry.ts,
                                                           entry.price}};
-            row.selectionId = static_cast<ImGuiID>(entry.id);
+            row.selectionId = static_cast<std::uint64_t>(entry.id);
             out.push_back(std::move(row));
             ++emitted;
         };
