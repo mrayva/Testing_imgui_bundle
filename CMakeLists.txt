@@ -71,6 +71,11 @@ endif()
 set(IMGUI_BUNDLE_WITH_IMMVISION OFF CACHE BOOL "" FORCE)
 set(IMMVISION_FETCH_OPENCV OFF CACHE BOOL "" FORCE)
 set(IMGUI_BUNDLE_WITH_IMGUI_TEX_INSPECT OFF CACHE BOOL "" FORCE)
+# imgui_rich_md adds -fwasm-exceptions to freetype/plutovg targets, which CMake rejects
+# on vcpkg's imported ones; the app renders no markdown, so it can go without
+if (EMSCRIPTEN OR VCPKG_TARGET_TRIPLET MATCHES "emscripten")
+    set(IMGUI_RICHMD_WASM_EXCEPTIONS OFF CACHE BOOL "" FORCE)
+endif()
 
 # Enable Backends
 set(HELLOIMGUI_USE_GLFW3 ON CACHE BOOL "" FORCE)
