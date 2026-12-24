@@ -1,0 +1,157 @@
+# Shared grid: design proposal
+
+Status: design accepted. Phase 1 is implemented (see "Phase 1 results" below).
+
+Scope: the GUI only (speed and features of the table/grid). Database work
+(`libdearsql`: engines, schema, queries) is out.
+
+## Where we are
+
+`tests/table_bench/run.sh`, CPU only, WSL2, 24 cores, ms. DearSQL is `TableRenderer`
+at `22194a5`.
+
+| 1M rows x 3 columns | DearSQL | Async | Reactive |
+|---|---|---|---|
+| idle frame | 0.026 | 0.019 | 0.016 |
+| scrolling frame (p95) | 0.038 | 0.03 | 0.02 |
+| first load | 73 | 38 | 320 |
+| new data: off the UI thread | - | 86 | 315 |
+| new data: UI stall | 15 | 0.1 | 0.1 |
+| filter keystroke | server side | 8 | 8 |
+
+| 100k rows x 3 columns | DearSQL | Async | FlexBuffers |
+|---|---|---|---|
+| idle frame | 0.026 | 0.019 | 0.078 |
+| new data: UI stall | 1.4 | 0.07 | 14.5 |
+| filter keystroke | server side | 0.8 | 1.3 |
+| frame with a filter typed | server side | 0.02 | 1.7 |
+
+| 1k rows, idle frame | DearSQL | Async | FlexBuffers |
+|---|---|---|---|
+| 20 columns | 0.114 | 0.073 | 0.085 |
+| 60 columns | 0.143 | 0.15 | 0.23 |
+
+What this says:
+
+- **Drawing is not the problem.** Every frame measured is under 0.4 ms of a 16.7 ms
+  budget, scrolling included.
+- **The costs are stalls and data hand-over:** FlexBuffers decodes on the UI thread
+  (14.5 ms at 100k rows), a filter keystroke rescans on the UI thread (8 ms at 1M),
+  and `ReactiveListWidget` formats every row on every refresh.
+- **`FlexbufferTableWidget` cannot scroll sideways**; it squeezes all columns into the
+  window. It also still filters every frame.
+- Skipping off-screen columns matters less than expected: at 60 columns `AsyncTableWidget`
+  is about level with DearSQL, which already skips them.
+
+## Features today
+
+| | DearSQL | Ours (varies by widget) |
+|---|---|---|
+| Selection | cells and ranges, drag, row numbers | whole rows (multi-select) |
+| Keyboard | cell navigation, scroll into view | ImGui row navigation |
+| Clipboard | copy cell, row, block; paste block | async, reactive: a method that copies selected rows, no Ctrl+C |
+| Editing | inline, dropdown, date picker, bool toggle, set NULL, clear, delete row | none |
+| Display | row numbers, NULL, edited and pending-delete marks | colour callbacks, custom renderer, icons |
+| Sort | header click, done by the server | client, multi-column |
+| Filter | "filter by value" menu, done by the server | client substring box |
+| Columns | resize | resize, reorder, hide, freeze |
+| Database-aware | follow foreign key | none |
+
+Keep everything in the right-hand column.
+
+## Proposal
+
+One `Grid` draws and handles input. A `GridSource` supplies data. The three widgets
+become sources behind their current public APIs.
+
+```cpp
+// one immutable set of rows. a new data set is a new source
+struct GridSource {
+    virtual int RowCount() const = 0;
+    virtual uint64_t RowId(int row) const = 0;            // stable across data sets
+    // text of one cell. may format into scratch. callable from any thread
+    virtual std::string_view Text(int row, int col, std::string& scratch) const = 0;
+    virtual bool Matches(int row, std::string_view filter) const = 0;
+    virtual std::function<bool(int, int)> Less(const GridSort*, int count) const = 0;
+};
+
+class Grid {
+public:
+    std::vector<GridColumn> columns;                    // header, width, flags
+    void SetSource(std::shared_ptr<const GridSource>);  // any thread
+    void Render(const char* id);                        // UI thread
+    // selection, clipboard, scroll-to-cell, callbacks (edit, delete, menu)
+};
+```
+
+Rules:
+
+1. **The UI thread does nothing that grows with the row count.** Filtering and sorting
+   build a *view* (a list of source rows). Above a threshold a worker builds it, and the
+   old view stays on screen until it is ready. This extends `Resorter` to cover filtering.
+2. **Decoding happens before `SetSource`,** on the producer's side. That takes the
+   FlexBuffers decode off the UI thread.
+3. **Text is formatted only when needed:** for cells on screen, and on the worker while
+   filtering. The cost moves, it does not vanish: a filter over typed data has to format
+   every cell once, so a source may cache.
+4. **Rows are identified by `uint64_t`,** not position or `ImGuiID`. Grid keeps its own
+   selection, so 32-bit hash collisions go away.
+5. **A cell range is positional.** When the view changes (sort, filter, new data), it
+   collapses to the cursor cell, found again by row id.
+6. **No dependency on DearSQL's theme or `imshell`.** Colours and icons come in through a
+   small style struct.
+7. More columns than ImGui allows (512): show the first ones and say so.
+
+Written fresh, using DearSQL's behaviour as the reference. Copying its code would need a
+licence check first.
+
+## Phases
+
+Each is its own pull request, with tests driven by real input events.
+
+| | Contents | Done when |
+|---|---|---|
+| 1 | `Grid`, `GridSource`, view worker; port `AsyncTableWidget` | existing tests pass; no frame or keystroke over 2 ms at 1M rows; idle no slower than today |
+| 2 | Port FlexBuffers and Reactive | no UI stall over 2 ms on new data; FlexBuffers scrolls sideways; Reactive hand-over near Async's |
+| 3 | Cell and range selection, keyboard, copy | behaves like DearSQL for drag, shift-click, arrows, Ctrl+C |
+| 4 | Row numbers, NULL, cell menu, filter by value | |
+| 5 | Editing: inline, paste, delete, set NULL, then dropdown and date editors | the conflict rules below are tested |
+| 6 | Hooks for database-aware extras (foreign key, server-side sort and filter) | |
+
+Phases 1 and 2 also close audit items 9 (ImGui ID conflicts) and, if the totals row is
+drawn as a pinned footer, 15.
+
+## Phase 1 results
+
+`database/grid/` holds the grid; `AsyncTableWidget` uses it with its public API unchanged.
+
+| `AsyncTableWidget`, ms | before | after |
+|---|---|---|
+| filter keystroke, 1M rows (UI time) | 8 | 0.09 |
+| keystroke until rows are ready, 1M rows | 8 | 8 |
+| idle frame, 1M rows x 3 | 0.019 | 0.018 |
+| idle frame, 100k rows x 60 | 0.15 | 0.08 |
+
+Where it differs from the proposal above:
+
+- Columns belong to `Grid`, not the source.
+- Selection is still ImGui's row selection, because callers read it directly. Rule 4
+  (64-bit ids) arrives with cell ranges in phase 3.
+- **Target missed:** Ctrl+A takes 4 ms at 100k rows and 47 ms at 1M, since that
+  selection stores every id. Phase 3 replaces it.
+
+Also fixed on the way: a sort set in code before the first frame was wiped by the header,
+and `SetSort(col, ImGuiSortDirection_None)` sorted descending instead of clearing.
+
+## To decide
+
+1. **Editing live data.** Proposed: an edit is pinned to (row id, column). If the value
+   changes underneath, keep what you typed and mark the cell; you choose on commit. If
+   the row disappears, drop the edit and say so.
+2. **Which tables need editing?** A streamed FlexBuffers table may only ever be read-only.
+   Proposed: editing is off unless a source provides an apply callback.
+3. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
+   beyond that scrolling is likely to lose precision (not tested).
+
+Changing a header click or keystroke to build the view on a worker means the result can
+arrive a frame or more later. Tests that expect it on the next frame will need to wait.
