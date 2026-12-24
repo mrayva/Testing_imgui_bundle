@@ -86,6 +86,34 @@ static std::unique_ptr<db::FlexbufferTableWidget<4096>> g_flexbufferTable;
 static std::unique_ptr<db::NatsAsioFlexbufferTransport> g_natsAsioFlexbuffer;
 #endif
 
+// ask a refresher to run now. the wasm build has no threads, so there the
+// refreshes run from the GUI loop instead
+#ifdef __EMSCRIPTEN__
+static bool g_refreshDue = false;
+static bool g_reactiveRefreshDue = false;
+static void RequestRefresh() { g_refreshDue = true; }
+static void RequestReactiveRefresh() { g_reactiveRefreshDue = true; }
+
+static void RunDueRefreshes() {
+    static double nextTable = 0.0;
+    static double nextReactive = 0.0;
+    const double now = ImGui::GetTime();
+    if (g_asyncTable && (g_refreshDue || now >= nextTable)) {
+        g_refreshDue = false;
+        nextTable = now + 3.0;
+        g_asyncTable->Refresh();
+    }
+    if (g_reactiveList && g_reactiveCollection && (g_reactiveRefreshDue || now >= nextReactive)) {
+        g_reactiveRefreshDue = false;
+        nextReactive = now + 1.0;
+        g_reactiveList->Refresh(*g_reactiveCollection);
+    }
+}
+#else
+static void RequestRefresh() { g_refreshCV.notify_one(); }
+static void RequestReactiveRefresh() { g_reactiveRefreshCV.notify_one(); }
+#endif
+
 static void PushUiError(const std::string& message) {
     if (g_errorLog.size() >= kMaxErrorLogEntries) {
         g_errorLog.erase(g_errorLog.begin());
@@ -176,6 +204,9 @@ static void PublishFlexbufferDemoFrame() {
 
 void Gui() {
     auto& io = ImGui::GetIO();
+#ifdef __EMSCRIPTEN__
+    RunDueRefreshes();
+#endif
     if (g_flexbufferTable) {
         g_flexbufferTable->Sync();
     }
@@ -280,7 +311,7 @@ void Gui() {
 
                 // Manual refresh button (wakes background thread)
                 if (ImGui::Button("Manual Refresh")) {
-                    g_refreshCV.notify_one();
+                    RequestRefresh();
                 }
 
                 ImGui::Separator();
@@ -306,7 +337,7 @@ void Gui() {
                         PushUiError("Add Rows failed", e);
                         PushStatusLine(g_dbStatusLog, std::string("Add Rows failed: ") + e.what());
                     }
-                    g_refreshCV.notify_one();
+                    RequestRefresh();
                 }
 
                 // Update every Nth row controls
@@ -343,7 +374,7 @@ void Gui() {
                         PushUiError("Update Rows failed", e);
                         PushStatusLine(g_dbStatusLog, std::string("Update Rows failed: ") + e.what());
                     }
-                    g_refreshCV.notify_one();
+                    RequestRefresh();
                 }
 
                 ImGui::Separator();
@@ -606,11 +637,11 @@ void Gui() {
                     double price = faker::number::decimal(1.0, 500.0);
                     long qty = faker::number::integer(1L, 1000L);
                     g_reactiveCollection->push_back(price, qty);
-                    g_reactiveRefreshCV.notify_one();
+                    RequestReactiveRefresh();
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Refresh Now")) {
-                    g_reactiveRefreshCV.notify_one();
+                    RequestReactiveRefresh();
                 }
 
                 ImGui::Separator();
@@ -628,7 +659,7 @@ void Gui() {
                         long qty = faker::number::integer(1L, 1000L);
                         g_reactiveCollection->push_back(price, qty);
                     }
-                    g_reactiveRefreshCV.notify_one();
+                    RequestReactiveRefresh();
                 }
 
                 // Update every Nth element controls
@@ -657,7 +688,7 @@ void Gui() {
                         g_reactiveCollection->elem1Var(ids[i]).value(price);
                         g_reactiveCollection->elem2Var(ids[i]).value(qty);
                     }
-                    g_reactiveRefreshCV.notify_one();
+                    RequestReactiveRefresh();
                 }
 
                 ImGui::Separator();
@@ -858,6 +889,7 @@ int main(int, char**) {
 #endif
     PublishFlexbufferDemoFrame();
 
+#ifndef __EMSCRIPTEN__
     // Start background refresh thread (every 3 seconds, or on manual trigger)
     g_refreshRunning = true;
     g_refreshThread = std::thread([]() {
@@ -872,6 +904,8 @@ int main(int, char**) {
             }
         }
     });
+
+#endif
 
     // Setup Reactive List Widget (phmap-backed collection)
     g_reactiveCollection = std::make_unique<DemoCollection>();
@@ -895,6 +929,7 @@ int main(int, char**) {
     // Initial snapshot
     g_reactiveList->Refresh(*g_reactiveCollection);
 
+#ifndef __EMSCRIPTEN__
     // Background refresh thread (1-second interval)
     g_reactiveRefreshRunning = true;
     g_reactiveRefreshThread = std::thread([]() {
@@ -909,6 +944,8 @@ int main(int, char**) {
             }
         }
     });
+
+#endif
 
     // ImmApp handles the setup of HelloImGui, ImGui, Implot, etc.
     HelloImGui::RunnerParams runnerParams;
