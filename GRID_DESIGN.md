@@ -245,6 +245,18 @@ The "Linked Tables" section of the demo shows both.
 Not done: paging (a server has to send all the rows it wants shown), and no real database
 behind the hooks.
 
+## Speed after phase 6
+
+Phases 3 to 6 had cost speed, mostly in cell selection, where every visible cell was an ImGui
+item with its own menu. Now only the cell under the mouse or with an open menu is one, and the
+rest are a background colour. NULL flags moved out of line in `AsyncTableWidget::Row`.
+
+| Async table, 20 columns | Phase 2 | Before | Now |
+|---|---|---|---|
+| Idle frame, cells and row numbers, ms | - | 0.147 | 0.065-0.068 |
+| Idle frame, row selection, ms | 0.064 | 0.070 | 0.069-0.080 |
+| Load 1M rows of 3 columns, ms | 37 | 62 | 47-50 |
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
