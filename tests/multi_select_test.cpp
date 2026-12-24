@@ -37,7 +37,7 @@ static void frame(const std::function<void()>& body) {
 
 // rows are clicked by position: the first row sits under the header row
 static int run(const char* name, const std::function<void()>& render,
-               ImGuiSelectionBasicStorage& selection, const std::function<bool()>& idsRight) {
+               db::GridSelection& selection, const std::function<bool()>& idsRight) {
     ImGuiIO& io = ImGui::GetIO();
     float top = 0, left = 0, step = 0;
     auto draw = [&] {
@@ -91,7 +91,7 @@ static int run(const char* name, const std::function<void()>& render,
     return 0;
 }
 
-static bool hasIds(const ImGuiSelectionBasicStorage& s) {
+static bool hasIds(const db::GridSelection& s) {
     for (ImGuiID id = 101; id <= 110; ++id)
         if (!s.Contains(id))
             return false;

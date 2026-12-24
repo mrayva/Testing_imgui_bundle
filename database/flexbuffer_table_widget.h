@@ -171,7 +171,7 @@ public:
     struct Row {
         std::vector<std::string> columns;
         std::vector<std::optional<long double>> numbers; // set for numeric and bool cells
-        ImGuiID selectionId = 0;
+        std::uint64_t selectionId = 0;
     };
 
     using Mailbox = LockFreeFlexbufferMailbox<MaxBinarySize>;
@@ -207,8 +207,10 @@ public:
 
     void EnableFilter(bool enable = true) { m_grid.filterEnabled = enable; }
     void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
-    const ImGuiSelectionBasicStorage& GetSelection() const { return m_grid.selection; }
-    ImGuiSelectionBasicStorage& GetSelection() { return m_grid.selection; }
+    // cells and ranges with spreadsheet keys and copy, instead of whole rows
+    void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
+    const GridSelection& GetSelection() const { return m_grid.selection; }
+    GridSelection& GetSelection() { return m_grid.selection; }
 
     /** Call once per UI frame. */
     void Sync() {
@@ -361,18 +363,18 @@ private:
         return {};
     }
 
-    static ImGuiID SelectionId(const flexbuffers::Reference& value, std::size_t fallback) {
-        if (value.IsInt()) return static_cast<ImGuiID>(value.AsInt64());
-        if (value.IsUInt()) return static_cast<ImGuiID>(value.AsUInt64());
+    static std::uint64_t SelectionId(const flexbuffers::Reference& value, std::size_t fallback) {
+        if (value.IsInt()) return static_cast<std::uint64_t>(value.AsInt64());
+        if (value.IsUInt()) return static_cast<std::uint64_t>(value.AsUInt64());
         if (value.IsString()) return HashSelectionString(value.AsString());
-        return static_cast<ImGuiID>(fallback + 1);
+        return static_cast<std::uint64_t>(fallback + 1);
     }
 
-    static ImGuiID HashSelectionString(const flexbuffers::String& value) {
-        std::uint32_t hash = 2166136261u;
+    static std::uint64_t HashSelectionString(const flexbuffers::String& value) {
+        std::uint64_t hash = 14695981039346656037ull;
         for (const char* p = value.c_str(); *p != '\0'; ++p) {
             hash ^= static_cast<std::uint8_t>(*p);
-            hash *= 16777619u;
+            hash *= 1099511628211ull;
         }
         return hash == 0 ? 1u : hash;
     }

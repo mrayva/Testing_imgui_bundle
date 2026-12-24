@@ -93,7 +93,7 @@ public:
 
         // Stable identity used by ImGui multi-selection. Zero preserves the
         // legacy display-index fallback for callers that do not set an ID.
-        ImGuiID selectionId = 0;
+        std::uint64_t selectionId = 0;
 
         Row() = default;
 
@@ -381,6 +381,8 @@ public:
      * @brief Enable row selection (single or multi)
      */
     void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    // cells and ranges with spreadsheet keys and copy, instead of whole rows
+    void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
 
     /**
      * @brief Set frozen columns/rows for scroll freeze
@@ -439,12 +441,12 @@ public:
     /**
      * @brief Get selection state (read-only access)
      */
-    const ImGuiSelectionBasicStorage& GetSelection() const { return m_grid.selection; }
+    const GridSelection& GetSelection() const { return m_grid.selection; }
 
     /**
      * @brief Get mutable selection state
      */
-    ImGuiSelectionBasicStorage& GetSelection() { return m_grid.selection; }
+    GridSelection& GetSelection() { return m_grid.selection; }
 
     /**
      * @brief Clear selection
@@ -463,7 +465,7 @@ public:
         // one pass over the rows: searching them once per selected id is quadratic
         for (int position = 0; position < view->rows(); ++position) {
             const int row = view->Row(position);
-            if (m_grid.selection.Contains(static_cast<ImGuiID>(view->source->RowId(row)))) {
+            if (m_grid.selection.Contains(static_cast<std::uint64_t>(view->source->RowId(row)))) {
                 result.push_back(position);
             }
         }
@@ -714,8 +716,8 @@ public:
     }
 
 private:
-    static ImGuiID SelectionIdForRow(const Row& row, size_t rowIndex) {
-        return row.selectionId != 0 ? row.selectionId : static_cast<ImGuiID>(rowIndex);
+    static std::uint64_t SelectionIdForRow(const Row& row, size_t rowIndex) {
+        return row.selectionId != 0 ? row.selectionId : static_cast<std::uint64_t>(rowIndex);
     }
 
     /**

@@ -1,6 +1,6 @@
 # Shared grid: design proposal
 
-Status: design accepted. Phases 1 and 2 are implemented (results below).
+Status: design accepted. Phases 1 to 3 are implemented (results below).
 
 Scope: the GUI only (speed and features of the table/grid). Database work
 (`libdearsql`: engines, schema, queries) is out.
@@ -159,6 +159,28 @@ and `SetSort(col, ImGuiSortDirection_None)` sorted descending instead of clearin
   row on the thread building the view: about 250 ms at 1M rows, then 15 ms per keystroke.
   With a filter typed, each refresh pays that on the refreshing thread, as before.
 - The totals row is pinned under the table.
+
+## Phase 3 results
+
+`Grid::cellSelection` (`EnableCellSelection()` on the widgets) selects blocks of cells: click,
+drag, shift-click, arrows, Home, End, Page Up and Down, Ctrl+arrows to an edge, Shift to
+extend, Ctrl+A, Escape and Ctrl+C (one cell as is, a block as CSV). The demo tables use it.
+Without it rows are selected as before, and Ctrl+C copies them with a header, tab-separated.
+Selected ids are 64-bit and kept sorted.
+
+| 1M rows, ms | rows | cells |
+|---|---|---|
+| idle frame | 0.02 | 0.02 |
+| Ctrl+A (was 47) | 2 | 5 |
+| new data with everything selected | 0.1 | 5.5 |
+
+- Cell mode re-reads the ids of the selected rows when the data changes, so a selection of
+  most of a million rows goes over the 2 ms budget.
+- A block follows its rows through new data. If a sort or filter moves them, it shrinks to
+  the cursor cell; if that row is gone, the selection is cleared.
+
+Also fixed: a table of about a million rows aborted when scrolled to the bottom (an ImGui
+clipper assertion, from float precision). This was there since phase 1.
 
 ## To decide
 
