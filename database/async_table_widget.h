@@ -432,7 +432,10 @@ public:
     void AddValueFilter(ValueFilter filter) { m_grid.AddValueFilter(std::move(filter)); }
     void ClearValueFilters() { m_grid.ClearValueFilters(); }
 
-    // read-only, nullable, date or a list of choices
+    // the current cell's whole value, to read or edit; put it where you like
+    void RenderInspector() { m_grid.RenderInspector(); }
+
+    // read-only, nullable, date, boolean or a list of choices
     GridColumn& Column(size_t index) { return m_grid.columns.at(index); }
 
     // a frozen column of row numbers; click one to select its row

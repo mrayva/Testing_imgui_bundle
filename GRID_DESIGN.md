@@ -274,6 +274,19 @@ clipper relies on that) and a huge value costs no more than a short one. Hoverin
 was cut, or is over 50 bytes, shows more of it: up to 30 lines or 4000 bytes. Copy, filter and
 edit use the whole value. Columns drawn by a custom renderer are that renderer's business.
 
+## Boolean columns and the value inspector
+
+After DearSQL's table and its value panel.
+
+- `GridColumn::boolean`: true/false, t/f, yes/no and 1/0 draw as a checkbox. A click on the box,
+  Space or Enter writes the opposite in the same spelling, through `hooks.edit`. NULL offers the
+  two values; other text is shown as it is.
+- `Grid::RenderInspector()`: the current cell's whole value, wherever the owner puts it, with
+  Apply (Ctrl+Enter), Revert and Set NULL. Unlike DearSQL, typed text stays with its cell when
+  another is selected, and data that changed underneath is pointed out before it is overwritten.
+
+The multi-index table in the demo shows both.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
