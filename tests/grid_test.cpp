@@ -334,6 +334,66 @@ static int run() {
     return 0;
 }
 
+// a missing value sorts last, is not handed to the extractor and filters apart from ""
+static int missingValues() {
+    Table table;
+    table.AddColumn("n", 100.0f);
+    table.SetColumnTypedExtractor(0, [](const Table::Row& row) -> std::any { return std::stoi(row.columns[0]); });
+    table.SetRefreshCallback([](auto& rows) {
+        for (const char* value : {"3", "1", "2"}) rows.push_back(Table::Row{{value}});
+        rows[1].SetNull(0);
+    });
+    table.Refresh();
+    table.SetSort(0, ImGuiSortDirection_Ascending);
+    settle(table);
+    std::string order;
+    table.SetRowColorCallback([&](const Table::Row& row, int) {
+        order += row.IsNull(0) ? "-" : row.columns[0];
+        return ImU32{0};
+    });
+    frame(table);
+    CHECK(order == "23-");
+    table.SetSort(0, ImGuiSortDirection_Descending);
+    settle(table);
+    order.clear();
+    frame(table);
+    CHECK(order == "-32");
+
+    // flexbuffers: a missing key and a null are both no value
+    db::FlexbufferTableWidget<(1u << 16)> flex;
+    flex.AddColumn("v", "v", 100.0f);
+    flexbuffers::Builder b;
+    b.Map([&] {
+        b.Vector("rows", [&] {
+            b.Map([&] { b.Null("v"); });
+            b.Map([&] { b.Int("v", 2); });
+            b.Map([&] { b.Int("other", 0); });
+            b.Map([&] { b.Int("v", 1); });
+        });
+    });
+    b.Finish();
+    CHECK(flex.Publish(b));
+    flex.Sync();
+    for (int i = 0; i < 3; ++i) show(flex);
+    ImGuiIO& io = ImGui::GetIO();
+    ImVec2 header;
+    for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+        const ImGuiTable* t = GImGui->Tables.TryGetMapData(i);
+        if (t && t->LastFrameActive == ImGui::GetFrameCount())
+            header = {t->OuterRect.Min.x + 30, t->OuterRect.Min.y + 8};
+    }
+    io.AddMousePosEvent(header.x, header.y); // ascending
+    show(flex);
+    io.AddMouseButtonEvent(0, true);
+    show(flex);
+    io.AddMouseButtonEvent(0, false);
+    for (int i = 0; i < 4; ++i) show(flex);
+    CHECK(flex.GetCell(0, 0) == "1");
+    CHECK(flex.GetCell(1, 0) == "2");
+    CHECK(flex.GetCell(2, 0).empty() && flex.GetCell(3, 0).empty());
+    return 0;
+}
+
 int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -344,6 +404,8 @@ int main() {
     int result = run();
     if (result == 0)
         result = flexAndReactive();
+    if (result == 0)
+        result = missingValues();
     ImGui::DestroyContext();
     return result;
 }

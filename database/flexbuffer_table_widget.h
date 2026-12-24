@@ -172,6 +172,7 @@ public:
         std::vector<std::string> columns;
         std::vector<std::optional<long double>> numbers; // set for numeric and bool cells
         std::uint64_t selectionId = 0;
+        std::vector<bool> nulls; // missing from the row, or null
     };
 
     using Mailbox = LockFreeFlexbufferMailbox<MaxBinarySize>;
@@ -207,6 +208,8 @@ public:
 
     void EnableFilter(bool enable = true) { m_grid.filterEnabled = enable; }
     void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    // a frozen column of row numbers; click one to select its row
+    void ShowRowNumbers(bool show = true) { m_grid.rowNumbers = show; }
     // cells and ranges with spreadsheet keys and copy, instead of whole rows
     void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
     const GridSelection& GetSelection() const { return m_grid.selection; }
@@ -277,6 +280,7 @@ private:
             for (const auto& column : m_columns) {
                 const auto value = map[column.key.c_str()];
                 row.columns.push_back(ScalarToString(value));
+                row.nulls.push_back(value.IsNull());
                 row.numbers.push_back(ScalarToNumber(value));
             }
             row.selectionId = SelectionId(map["id"], rowIndex);
@@ -319,14 +323,20 @@ private:
             return col < static_cast<int>(cells.size()) ? std::string_view(cells[col]) : std::string_view();
         }
 
+        bool IsNull(int row, int col) const override {
+            const auto& nulls = rows[row].nulls;
+            return col < static_cast<int>(nulls.size()) && nulls[col];
+        }
+
         bool Matches(int row, std::string_view filter) const override {
+
             for (const auto& cell : rows[row].columns) {
                 if (cell.find(filter) != std::string::npos) return true;
             }
             return false;
         }
 
-        // numbers first and by value, then text; descending reverses the whole order
+        // numbers first and by value, then text, then NULL; descending reverses the whole order
         std::function<bool(int, int)> Less(const GridSort* sorts, int count) const override {
             if (count <= 0 || rows.empty()) return {};
             std::vector<GridSort> specs(sorts, sorts + count);
@@ -338,6 +348,11 @@ private:
                     const Row& lhs = rows[spec.ascending ? left : right];
                     const Row& rhs = rows[spec.ascending ? right : left];
                     const auto column = static_cast<std::size_t>(spec.column);
+                    const bool an = lhs.nulls[column], bn = rhs.nulls[column];
+                    if (an || bn) {
+                        if (an != bn) return bn;
+                        continue;
+                    }
                     const auto& a = lhs.numbers[column];
                     const auto& b = rhs.numbers[column];
                     if (a && b) {
