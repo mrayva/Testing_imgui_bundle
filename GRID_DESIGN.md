@@ -1,6 +1,6 @@
 # Shared grid: design proposal
 
-Status: design accepted. Phases 1 to 4 are implemented (results below).
+Status: design accepted. Phases 1 to 5 are implemented (results below).
 
 Scope: the GUI only (speed and features of the table/grid). Database work
 (`libdearsql`: engines, schema, queries) is out.
@@ -201,14 +201,37 @@ thread 0.07 ms and the rows are ready in 20 ms.
 Also fixed: the clipper assertion could still fire when a very large table, scrolled far
 down, was given few rows.
 
+## Phase 5 results
+
+A table is editable once `Grid::hooks.edit` is set (`SetEditCallback()` on
+`AsyncTableWidget`), with cell selection. The grid hands over `{row id, column, value}`; the
+owner writes and publishes new data, or returns why it could not.
+
+- Start: Enter, F2, double-click, typing over a cell, or the menu. Enter commits and moves
+  down, Tab moves right, a click elsewhere commits, Escape cancels.
+- Delete empties the selected cells, Ctrl+V pastes a block or fills a selection, the menu
+  sets NULL and deletes rows.
+- Editors: a text field (a box for long or multi-line values), a list of choices, a calendar
+  that keeps the time. `GridColumn` has `readOnly`, `nullable`, `date`, `options`.
+
+Conflict rules, each covered by `grid_editing_test`:
+
+- An edit belongs to (row id, column) and follows its row through sorts and new data.
+- If the value changes underneath, the typed text stays, the cell is marked, and on commit
+  you choose between yours and theirs. Text left untouched is not written.
+- If the row is no longer shown, the edit is dropped and the message keeps what was typed.
+
+Safeguards: changing more than 100 cells at once, and deleting rows, ask first.
+
+Not done: bool toggles; editing on the reactive list. FlexBuffers tables stay read-only.
+The callbacks run on the UI thread, so a slow store has to queue the write.
+Paste, delete and set NULL do not check for changes made while a confirmation is open.
+
+Also fixed: a table without its own scroll area never took the keyboard.
+
 ## To decide
 
-1. **Editing live data.** Proposed: an edit is pinned to (row id, column). If the value
-   changes underneath, keep what you typed and mark the cell; you choose on commit. If
-   the row disappears, drop the edit and say so.
-2. **Which tables need editing?** A streamed FlexBuffers table may only ever be read-only.
-   Proposed: editing is off unless a source provides an apply callback.
-3. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
+1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
    beyond that scrolling is likely to lose precision (not tested).
 
 Changing a header click or keystroke to build the view on a worker means the result can
