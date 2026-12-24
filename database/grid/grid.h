@@ -292,6 +292,7 @@ public:
         ReadSortClicks();
 
         const bool popupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        ReadMouse(popupOpen);
         const bool rowSelection = selectionEnabled && !cellSelection;
         const bool cellMode = selectionEnabled && cellSelection;
         if (cellMode) {
@@ -424,6 +425,7 @@ private:
 
         const bool cellMode = selectionEnabled && cellSelection;
         bool needSelectable = selectionEnabled && !cellSelection;
+        const bool rowChosen = cellMode && !HasRange() && selection.Size > 0 && selection.Contains(source.RowId(row));
         if (rowNumbers && ImGui::TableSetColumnIndex(0)) {
             if (needSelectable) {
                 needSelectable = false;
@@ -432,7 +434,6 @@ private:
             }
             if (cellMode) {
                 NumberSelectable(view, idx);
-                ImGui::SameLine(0.0f, 0.0f);
             }
             ImGui::TextDisabled("%d", idx + 1);
         }
@@ -447,9 +448,10 @@ private:
 
                 continue;
             }
+            ImU32 background = 0;
             if (hooks.cellColor) {
-                if (const ImU32 color = hooks.cellColor(source, row, position, col)) {
-                    ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, color);
+                if ((background = hooks.cellColor(source, row, position, col))) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, background);
                 }
             }
             if (needSelectable) { // in the first cell on screen; it spans the row
@@ -459,8 +461,7 @@ private:
             }
             const float textTop = ImGui::GetCursorScreenPos().y;
             if (cellMode) {
-                CellSelectable(view, idx, row, position, col);
-                ImGui::SameLine(0.0f, 0.0f);
+                CellInput(view, idx, row, position, col, rowChosen, background);
             }
             if (edited) {
                 DrawEditor(view, idx);
@@ -651,8 +652,7 @@ private:
     bool HasRange() const { return m_cursor.row >= 0; }
 
     int Slot(int column) const { // place among the shown columns, left to right
-        const auto it = std::find(m_shownColumns.begin(), m_shownColumns.end(), column);
-        return it == m_shownColumns.end() ? 0 : static_cast<int>(it - m_shownColumns.begin());
+        return column >= 0 && column < static_cast<int>(m_slots.size()) ? m_slots[column] : 0;
     }
 
     void DropRange() {
@@ -702,6 +702,10 @@ private:
             const int column = table->DisplayOrderToIndex[order];
             if (table->Columns[column].IsEnabled) m_shownColumns.push_back(column - m_offset);
         }
+        m_slots.assign(static_cast<std::size_t>(columnCount), 0);
+        for (int slot = 0; slot < static_cast<int>(m_shownColumns.size()); ++slot) {
+            m_slots[m_shownColumns[slot]] = slot;
+        }
         if (selection.Revision() != m_rangeRevision) {
             DropRange(); // the caller changed the selection
             m_rangeRevision = selection.Revision();
@@ -732,21 +736,32 @@ private:
         return slot >= std::min(a, b) && slot <= std::max(a, b);
     }
 
-    void CellSelectable(const GridView& view, int idx, int row, int position, int column) {
+    // selection colour, mouse and menu of one cell. only a cell the mouse or a menu is on
+    // becomes an ImGui item: an item in every visible cell was most of the frame
+    void CellInput(const GridView& view, int idx, int row, int position, int column, bool rowChosen,
+                   ImU32 background) {
         const ImGuiTable* table = ImGui::GetCurrentTable();
-        const bool selected =
-            HasRange() ? InRange(idx, column) : selection.Contains(view.source->RowId(row));
-        char label[48];
-        std::snprintf(label, sizeof(label), "##cell%d_%d", idx, column);
+        const bool selected = HasRange() ? InRange(idx, column) : rowChosen;
         const float textTop = ImGui::GetCursorScreenPos().y;
-        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true); // the arrows are ours
-        ImGui::Selectable(label, selected, ImGuiSelectableFlags_AllowOverlap);
-        ImGui::PopItemFlag();
-
         const ImGuiTableColumn& bounds = table->Columns[column + m_offset];
         const float top = textTop - ImGui::GetStyle().CellPadding.y;
         const float bottom = textTop + ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y;
         const bool under = Under(bounds, textTop);
+        const bool behindPopup = !under && m_popupOpen && Under(bounds, textTop, true);
+        const bool hasMenu = m_popupOpen && idx == m_menuIdx && column == m_menuCellColumn;
+        const bool item = under || behindPopup || hasMenu;
+        if (item) {
+            char label[48];
+            std::snprintf(label, sizeof(label), "##cell%d_%d", idx, column);
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true); // the arrows are ours
+            ImGui::Selectable(label, selected, ImGuiSelectableFlags_AllowOverlap);
+            ImGui::PopItemFlag();
+            ImGui::SameLine(0.0f, 0.0f);
+        } else if (selected) {
+            const ImU32 highlight = ImGui::GetColorU32(ImGuiCol_Header);
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg,
+                                   background ? ImAlphaBlendColors(background, highlight) : highlight);
+        }
 
         if (m_editor.Active() && idx == m_editRow && column == m_editor.Column()) {
             m_cellClicked = m_cellClicked || under; // the editor has the mouse here
@@ -760,14 +775,19 @@ private:
             m_dragging = true;
             m_draggingRows = false;
             m_cellClicked = true;
-        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
-                   Under(bounds, textTop, ImGuiHoveredFlags_AllowWhenBlockedByPopup)) {
+        } else if ((under || behindPopup) && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             if (!InRange(idx, column)) MoveTo(view, idx, column, false);
             m_cellClicked = true;
         } else if (under && m_dragging && !m_draggingRows && (m_cursor.row != idx || m_cursor.column != column)) {
             MoveTo(view, idx, column, true);
         }
-        RowMenu(*view.source, idx, row, position, column);
+        if (item) {
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) && (under || behindPopup)) {
+                m_menuIdx = idx; // stays an item while its menu is open
+                m_menuCellColumn = column;
+            }
+            RowMenu(*view.source, idx, row, position, column);
+        }
 
         if (m_scrollToCursor && idx == m_cursor.row && column == m_cursor.column) {
             const ImRect& clip = table->InnerClipRect;
@@ -795,13 +815,22 @@ private:
     }
 
     // is the mouse over this column of the row whose text starts at textTop
-    static bool Under(const ImGuiTableColumn& bounds, float textTop, ImGuiHoveredFlags extra = 0) {
-        const ImGuiTable* table = ImGui::GetCurrentTable();
-        const ImVec2 mouse = ImGui::GetMousePos();
+    bool Under(const ImGuiTableColumn& bounds, float textTop, bool behindPopup = false) const {
+        if (!(behindPopup ? m_mouseBehindPopup : m_mouseOnTable)) return false;
         const float padding = ImGui::GetStyle().CellPadding.y;
-        return mouse.x >= bounds.MinX && mouse.x < bounds.MaxX && mouse.y >= textTop - padding &&
-               mouse.y < textTop + ImGui::GetTextLineHeight() + padding && table->InnerClipRect.Contains(mouse) &&
-               ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem | extra);
+        return m_mouse.y >= textTop - padding && m_mouse.y < textTop + ImGui::GetTextLineHeight() + padding &&
+               m_mouse.x >= bounds.MinX && m_mouse.x < bounds.MaxX;
+    }
+
+    void ReadMouse(bool popupOpen) {
+        const ImGuiTable* table = ImGui::GetCurrentTable();
+        m_mouse = ImGui::GetMousePos();
+        const bool inside = table->InnerClipRect.Contains(m_mouse);
+        m_popupOpen = popupOpen;
+        m_mouseOnTable = inside && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        m_mouseBehindPopup = inside && popupOpen &&
+                             ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+                                                    ImGuiHoveredFlags_AllowWhenBlockedByPopup);
     }
 
     // the whole row, from the anchor's row when extending
@@ -817,12 +846,13 @@ private:
 
     void NumberSelectable(const GridView& view, int idx) {
         const float textTop = ImGui::GetCursorScreenPos().y;
+        if (!Under(ImGui::GetCurrentTable()->Columns[0], textTop)) return;
         char label[32];
         std::snprintf(label, sizeof(label), "##number%d", idx);
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
         ImGui::Selectable(label, false, ImGuiSelectableFlags_AllowOverlap);
         ImGui::PopItemFlag();
-        if (!Under(ImGui::GetCurrentTable()->Columns[0], textTop)) return;
+        ImGui::SameLine(0.0f, 0.0f);
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             SelectRow(view, idx, ImGui::GetIO().KeyShift);
             m_dragging = m_draggingRows = true;
@@ -1422,6 +1452,10 @@ private:
     bool m_hasKeyboard = false;
     Cell m_anchor, m_cursor;
     std::vector<int> m_shownColumns; // as on screen, left to right
+    std::vector<int> m_slots;        // column -> its place in m_shownColumns
+    ImVec2 m_mouse;                  // this frame's, while drawing rows
+    bool m_mouseOnTable = false, m_mouseBehindPopup = false, m_popupOpen = false;
+    int m_menuIdx = -1, m_menuCellColumn = -1; // the cell whose menu was last opened
     const void* m_rangeSource = nullptr;
     std::uint64_t m_rangeSortGeneration = 0;
     std::uint64_t m_rangeFilterGeneration = 0;

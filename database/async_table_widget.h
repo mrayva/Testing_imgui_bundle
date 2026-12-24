@@ -96,14 +96,17 @@ public:
         std::uint64_t selectionId = 0;
 
         // columns with no value: shown as NULL, sorted last
-        std::vector<bool> nulls;
+        // kept out of line: most rows have none, and there may be millions of rows
+        std::shared_ptr<const std::vector<bool>> nulls;
         void SetNull(size_t column) {
             if (column >= columns.size()) return;
-            nulls.resize(columns.size());
-            nulls[column] = true;
+            auto next = nulls ? std::make_shared<std::vector<bool>>(*nulls) : std::make_shared<std::vector<bool>>();
+            next->resize(columns.size());
+            (*next)[column] = true;
+            nulls = std::move(next); // a copy of this row keeps its own
             columns[column].clear();
         }
-        bool IsNull(size_t column) const { return column < nulls.size() && nulls[column]; }
+        bool IsNull(size_t column) const { return nulls && column < nulls->size() && (*nulls)[column]; }
 
         Row() = default;
 
