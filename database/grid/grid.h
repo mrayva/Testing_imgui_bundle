@@ -30,6 +30,8 @@ struct GridColumn {
     bool nullable = false;                    // offers Set NULL
     bool date = false;                        // edited with a calendar, as YYYY-MM-DD
     std::vector<std::string> options = {};    // edited by picking one of these
+    // what this column's values point at, for "Go to ..." (needs hooks.follow)
+    std::string linkTo = {};
 };
 
 
@@ -40,6 +42,21 @@ struct ValueFilter {
     bool null = false;
     std::string label; // as it was shown
     bool operator==(const ValueFilter&) const = default;
+};
+
+// what the user wants to see, for an owner that sorts and filters itself
+struct GridQuery {
+    std::uint64_t revision = 0; // give it back with the rows: older answers are dropped
+    std::vector<GridSort> sorts;
+    std::string filter; // the filter box, as applied
+    std::vector<ValueFilter> values;
+};
+
+// a cell of a linking column that the user followed
+struct CellLink {
+    std::uint64_t rowId = 0;
+    int column = -1;
+    std::string value;
 };
 
 // what a grid shows: a source, the order of its rows, and which of them pass the filter.
@@ -89,6 +106,12 @@ public:
         // the UI thread, so it must not block
         std::function<std::string(const std::vector<CellEdit>&)> edit;
         std::function<std::string(const std::vector<std::uint64_t>&)> removeRows;
+        std::function<void(const CellLink&)> follow;
+        // set it and the grid stops sorting and filtering: it says what is wanted and
+        // shows whatever SetSource() then brings, in that order. called on the thread
+        // that made the change (usually the UI thread), so it must not block. set it
+        // before the grid is used
+        std::function<void(const GridQuery&)> query;
     };
 
     std::vector<GridColumn> columns;
@@ -111,8 +134,27 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             m_source = std::move(source);
+            m_waiting = false;
         }
         Build();
+    }
+
+    // the answer to a query: ignored when the user has asked for something else since
+    void SetSource(std::shared_ptr<const GridSource> source, std::uint64_t revision) {
+        std::lock_guard<std::mutex> build(m_buildMutex);
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (revision < m_queryRevision) return;
+            m_source = std::move(source);
+            m_waiting = false;
+        }
+        Build();
+    }
+
+    // true from a query until its rows arrive
+    bool Waiting() const {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        return m_waiting;
     }
 
     std::shared_ptr<const GridView> View() const {
@@ -153,13 +195,7 @@ public:
     }
 
     void ClearValueFilters() {
-        {
-            std::lock_guard<std::mutex> lock(m_stateMutex);
-            if (m_values.empty()) return;
-            m_values.clear();
-            ++m_filterGeneration;
-        }
-        RequestBuild();
+        if (DropValueFilters()) RequestBuild();
     }
 
     std::vector<ValueFilter> ValueFilters() const {
@@ -175,18 +211,23 @@ public:
     bool Busy() const { return m_worker.Busy(); }
 
     void Render(const char* tableId) {
+        bool apply = true;
         if (filterEnabled) {
             ImGui::PushID(tableId); // several grids can share a window
             ImGui::InputText("Filter", m_filterBuffer, sizeof(m_filterBuffer));
+            // a server is asked once, when the field is left, not on every keystroke
+            apply = !hooks.query || ImGui::IsItemDeactivatedAfterEdit();
             ImGui::SameLine();
             if (ImGui::Button("Clear")) {
                 m_filterBuffer[0] = '\0';
-                ClearValueFilters();
+                apply = true;
+                const bool dropped = DropValueFilters(); // one request for both
+                if (StoreFilter({}) || dropped) RequestBuild();
             }
             ImGui::PopID();
         }
         FilterChips(tableId);
-        if (StoreFilter(filterEnabled ? std::string_view(m_filterBuffer) : std::string_view())) {
+        if (apply && StoreFilter(filterEnabled ? std::string_view(m_filterBuffer) : std::string_view())) {
             RequestBuild();
         }
 
@@ -197,6 +238,11 @@ public:
             ImGui::Text("%d rows (%d selected)", size, selection.Size);
         } else {
             ImGui::Text("%d rows", size);
+        }
+
+        if (Waiting()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("loading...");
         }
 
         if (hooks.status) {
@@ -411,6 +457,7 @@ private:
                 RowSelectable(view, idx, row, position);
                 ImGui::SameLine(0.0f, 0.0f);
             }
+            const float textTop = ImGui::GetCursorScreenPos().y;
             if (cellMode) {
                 CellSelectable(view, idx, row, position, col);
                 ImGui::SameLine(0.0f, 0.0f);
@@ -424,10 +471,48 @@ private:
                 const std::string_view text = source.Text(row, col, m_scratch);
                 ImGui::TextUnformatted(text.data(), text.data() + text.size());
             }
+            if (!edited && CanFollow(source, row, col)) {
+                const bool current = cellMode && idx == m_cursor.row && col == m_cursor.column;
+                if (current || Under(ImGui::GetCurrentTable()->Columns[col + m_offset], textTop)) {
+                    LinkButton(source, row, col, textTop);
+                }
+            }
         }
 
         if (!selectionEnabled) {
             RowMenu(source, idx, row, position, -1);
+        }
+    }
+
+    // ---- links ----
+
+    bool CanFollow(const GridSource& source, int row, int column) const {
+        return hooks.follow && column >= 0 && column < static_cast<int>(columns.size()) &&
+               !columns[column].linkTo.empty() && !source.IsNull(row, column);
+    }
+
+    void Follow(const GridSource& source, int row, int column) {
+        std::string scratch;
+        hooks.follow({source.RowId(row), column, std::string(source.Value(row, column, scratch))});
+    }
+
+    // an arrow at the right edge of the cell. drawn and hit-tested by hand: it must not
+    // move the layout cursor
+    void LinkButton(const GridSource& source, int row, int column, float textTop) {
+        const ImGuiTable* table = ImGui::GetCurrentTable();
+        const float side = ImGui::GetTextLineHeight();
+        const ImVec2 min(table->Columns[column + m_offset].WorkMaxX - side, textTop);
+        const ImVec2 max(min.x + side, min.y + side);
+        const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                             table->InnerClipRect.Contains(ImGui::GetMousePos()) &&
+                             ImGui::IsMouseHoveringRect(min, max);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_FrameBg)); // over long text
+        ImGui::RenderArrow(draw, min, ImGui::GetColorU32(hovered ? ImGuiCol_Text : ImGuiCol_TextDisabled),
+                           ImGuiDir_Right, 0.8f);
+        if (hovered) {
+            ImGui::SetTooltip("Go to %s", columns[column].linkTo.c_str());
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) Follow(source, row, column);
         }
     }
 
@@ -488,6 +573,10 @@ private:
                 filter.value = source.Value(row, column, scratch);
             }
             AddValueFilter(std::move(filter));
+        }
+        if (cell && CanFollow(source, row, column)) {
+            const std::string label = "Go to " + columns[column].linkTo;
+            if (ImGui::MenuItem(label.c_str())) Follow(source, row, column);
         }
         if (cellSelection && hooks.edit) {
             ImGui::Separator();
@@ -1189,6 +1278,10 @@ private:
 
     // small tables at once; large ones, or a build already running, go to the worker
     void RequestBuild() {
+        if (hooks.query) {
+            SendQuery();
+            return;
+        }
         if (View()->rows() <= static_cast<int>(Resorter::kInlineRows)) {
             std::unique_lock<std::mutex> build(m_buildMutex, std::try_to_lock);
             if (build.owns_lock()) {
@@ -1200,6 +1293,25 @@ private:
             std::lock_guard<std::mutex> build(m_buildMutex);
             Build();
         });
+    }
+
+    // no lock is held while the owner runs: it may answer before returning
+    void SendQuery() {
+        GridQuery query;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            query = {++m_queryRevision, m_sorts, m_filter, m_values};
+            m_waiting = true;
+        }
+        hooks.query(query);
+    }
+
+    bool DropValueFilters() {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if (m_values.empty()) return false;
+        m_values.clear();
+        ++m_filterGeneration;
+        return true;
     }
 
     // call with m_buildMutex held, so an older view cannot land last
@@ -1219,9 +1331,11 @@ private:
         const bool sameOrder =
             previous->source == next->source && previous->sortGeneration == next->sortGeneration;
 
+        // a source that answers queries is shown as it comes
+        const bool served = static_cast<bool>(hooks.query);
         if (sameOrder) {
             next->order = previous->order;
-        } else if (next->source && !sorts.empty()) {
+        } else if (!served && next->source && !sorts.empty()) {
             Guarded([&] {
                 if (auto less = next->source->Less(sorts.data(), static_cast<int>(sorts.size()))) {
                     next->order = std::make_shared<const std::vector<int>>(
@@ -1230,7 +1344,7 @@ private:
             });
         }
 
-        if (next->source && (!next->filter.empty() || !next->values.empty())) {
+        if (!served && next->source && (!next->filter.empty() || !next->values.empty())) {
             if (sameOrder && previous->filterGeneration == next->filterGeneration) {
                 next->shown = previous->shown;
             } else {
@@ -1287,6 +1401,8 @@ private:
     std::uint64_t m_filterGeneration = 0;
     std::vector<GridSort> m_sorts;
     std::uint64_t m_sortGeneration = 0;
+    std::uint64_t m_queryRevision = 0;
+    bool m_waiting = false;
 
     std::mutex m_buildMutex; // one build at a time
     mutable std::mutex m_viewMutex;
