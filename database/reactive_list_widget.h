@@ -13,6 +13,7 @@
 #include <mutex>
 #include <type_traits>
 #include "imgui.h"
+#include "visible_rows.h"
 
 namespace db {
 
@@ -164,15 +165,13 @@ public:
         const auto& rows = snapshot->rows;
 
         std::vector<int> result;
-        void* it = nullptr;
-        ImGuiID id;
-        auto& sel = const_cast<ImGuiSelectionBasicStorage&>(m_selection);
-        while (sel.GetNextSelectedItem(&it, &id)) {
-            for (int rowIdx = 0; rowIdx < (int)rows.size(); ++rowIdx) {
-                if (static_cast<ImGuiID>(rows[rowIdx].id) == id) {
-                    result.push_back(rowIdx);
-                    break;
-                }
+        if (m_selection.Size == 0) {
+            return result;
+        }
+        // one pass over the rows: searching them once per selected id is quadratic
+        for (int rowIdx = 0; rowIdx < (int)rows.size(); ++rowIdx) {
+            if (m_selection.Contains(static_cast<ImGuiID>(rows[rowIdx].id))) {
+                result.push_back(rowIdx);
             }
         }
         return result;
@@ -246,29 +245,20 @@ public:
             }
         }
 
-        // Build filtered indices
-        std::vector<int> filtered;
-        if (m_filterEnabled && m_filterBuf[0] != '\0') {
-            for (int i = 0; i < (int)rows.size(); i++) {
-                const auto& r = rows[i];
-                if (r.idStr.find(m_filterBuf) != std::string::npos ||
-                    r.elem1Str.find(m_filterBuf) != std::string::npos ||
-                    r.elem2Str.find(m_filterBuf) != std::string::npos) {
-                    filtered.push_back(i);
-                }
-            }
-        } else {
-            filtered.reserve(rows.size());
-            for (int i = 0; i < (int)rows.size(); i++) {
-                filtered.push_back(i);
-            }
-        }
+        // Visible rows; rescanned only on a new snapshot or filter text
+        const std::string_view filter = m_filterEnabled ? std::string_view(m_filterBuf) : std::string_view();
+        m_visible.Update(snapshot, static_cast<int>(rows.size()), filter, [&](int i) {
+            const auto& r = rows[i];
+            return r.idStr.find(filter) != std::string::npos ||
+                   r.elem1Str.find(filter) != std::string::npos ||
+                   r.elem2Str.find(filter) != std::string::npos;
+        });
 
         // Row count display
         if (m_selectionEnabled && m_selection.Size > 0) {
-            ImGui::Text("%zu rows (%d selected)", filtered.size(), m_selection.Size);
+            ImGui::Text("%zu rows (%d selected)", m_visible.size(), m_selection.Size);
         } else {
-            ImGui::Text("%zu rows", filtered.size());
+            ImGui::Text("%zu rows", m_visible.size());
         }
 
         // Begin table
@@ -298,7 +288,7 @@ public:
             }
         }
 
-        FrameView view{&rows, filtered.data()};
+        FrameView view{&rows, &m_visible};
 
         // Begin multi-select
         ImGuiMultiSelectIO* msIO = nullptr;
@@ -309,21 +299,21 @@ public:
             m_selection.UserData = &view;
             m_selection.AdapterIndexToStorageId = [](ImGuiSelectionBasicStorage* self, int idx) {
                 const auto* v = static_cast<const FrameView*>(self->UserData);
-                return static_cast<ImGuiID>((*v->rows)[v->order[idx]].id);
+                return static_cast<ImGuiID>((*v->rows)[(*v->order)[idx]].id);
             };
-            msIO = ImGui::BeginMultiSelect(msFlags, m_selection.Size, (int)filtered.size());
+            msIO = ImGui::BeginMultiSelect(msFlags, m_selection.Size, m_visible.size());
             m_selection.ApplyRequests(msIO);
         }
 
         // Clipper for virtualized rows
         ImGuiListClipper clipper;
-        clipper.Begin((int)filtered.size());
+        clipper.Begin(m_visible.size());
         // the shift-click anchor has to stay submitted when scrolled out of view
-        if (msIO && msIO->RangeSrcItem >= 0 && msIO->RangeSrcItem < (ImGuiSelectionUserData)filtered.size()) {
+        if (msIO && msIO->RangeSrcItem >= 0 && msIO->RangeSrcItem < (ImGuiSelectionUserData)m_visible.size()) {
             clipper.IncludeItemByIndex((int)msIO->RangeSrcItem);
         }
 
-        if (m_scrollToRow >= 0 && m_scrollToRow < (int)filtered.size()) {
+        if (m_scrollToRow >= 0 && m_scrollToRow < m_visible.size()) {
             clipper.IncludeItemsByIndex(m_scrollToRow, m_scrollToRow + 1);
             ImGui::SetScrollY(m_scrollToRow * ImGui::GetTextLineHeightWithSpacing());
             m_scrollToRow = -1;
@@ -331,7 +321,7 @@ public:
 
         while (clipper.Step()) {
             for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; idx++) {
-                int dataIdx = filtered[idx];
+                int dataIdx = m_visible[idx];
                 const SnapshotRow& row = rows[dataIdx];
 
                 ImGui::TableNextRow();
@@ -435,15 +425,9 @@ public:
         std::string text;
         text += m_headers[0] + '\t' + m_headers[1] + '\t' + m_headers[2] + '\n';
 
-        void* it = nullptr;
-        ImGuiID id;
-        auto& sel = const_cast<ImGuiSelectionBasicStorage&>(m_selection);
-        while (sel.GetNextSelectedItem(&it, &id)) {
-            for (const auto& row : rows) {
-                if (static_cast<ImGuiID>(row.id) == id) {
-                    text += row.idStr + '\t' + row.elem1Str + '\t' + row.elem2Str + '\n';
-                    break;
-                }
+        for (const auto& row : rows) {
+            if (m_selection.Contains(static_cast<ImGuiID>(row.id))) {
+                text += row.idStr + '\t' + row.elem1Str + '\t' + row.elem2Str + '\n';
             }
         }
 
@@ -555,7 +539,7 @@ private:
     // display order of the current frame, for mapping ImGui item indices to row ids
     struct FrameView {
         const std::vector<SnapshotRow>* rows = nullptr;
-        const int* order = nullptr;
+        const VisibleRows* order = nullptr;
     };
 
     // Table config
@@ -586,6 +570,7 @@ private:
     // Selection
     bool m_selectionEnabled = false;
     ImGuiSelectionBasicStorage m_selection;
+    VisibleRows m_visible; // GUI thread only
 
     // Callbacks
     RowColorCallback    m_rowColorCb;

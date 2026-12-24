@@ -33,9 +33,9 @@ Everything else, and all the performance items, are still open.
 - "Update Rows" runs one unindexed `UPDATE` per row, outside a transaction, on the UI
   thread: quadratic, 10 000 rows is about 10^8 row visits.
 - Sorting `AsyncTableWidget` builds a `std::any` (copying strings) twice per comparison.
-- Every frame each widget allocates an O(rows) index vector, even with no filter, and
-  filtering rescans every cell every frame.
-- `GetSelectedIndices` / `CopySelectionToClipboard` are O(selected × rows).
+- `FlexbufferTableWidget` allocates an O(rows) index vector and rescans for its filter
+  every frame. (Fixed in the other two widgets, as is their O(selected × rows)
+  selection lookup.)
 - Each refresh rebuilds and re-formats every row, even when nothing changed.
 - `BuildAsyncRows` keeps scanning after `limit` is reached.
 - The NATS log and incoming queue grow without bound; the log draws every line.
