@@ -394,6 +394,47 @@ static int missingValues() {
     return 0;
 }
 
+// a value of many lines or many bytes takes one line of one row
+static int longValues() {
+    using db::Grid;
+    CHECK(Grid::CellLine("one\ntwo") == "one" && Grid::CellLine("one\r\ntwo") == "one");
+    CHECK(Grid::CellLine("\nbelow").empty() && Grid::CellLine("plain") == "plain");
+    CHECK(Grid::CellLine(std::string(100000, 'x')).size() == Grid::kCellBytes);
+    // a two-byte character across the limit is left out whole
+    const std::string wide = std::string(Grid::kCellBytes - 1, 'x') + "\xc3\xa9 and more";
+    CHECK(Grid::CellLine(wide).size() == Grid::kCellBytes - 1);
+
+    Table table;
+    table.AddColumn("value", 200.0f);
+    std::string lines;
+    for (int i = 0; i < 200; ++i) lines += "line\n";
+    std::vector<Table::Row> rows = {{{"short"}}, {{lines}}, {{std::string(1 << 20, 'y')}}, {{"last"}}};
+    for (int i = 0; i < 4; ++i) rows[i].selectionId = i + 1;
+    table.SetData(std::move(rows));
+    std::map<int, float> top;
+    table.SetColumnCellRenderer(0, [&](const Table::Row& row, int) {
+        top[static_cast<int>(row.selectionId)] = ImGui::GetCursorScreenPos().y;
+        return false; // the grid draws the text
+    });
+    for (int i = 0; i < 3; ++i) frame(table);
+    CHECK(top.size() == 4);
+    const float height = top[2] - top[1];
+    CHECK(height < 40.0f && top[3] - top[2] == height && top[4] - top[3] == height);
+    CHECK(ImGui::GetDrawData()->TotalVtxCount < 40000); // not a megabyte of glyphs
+
+    // hovering shows the rest
+    ImGui::GetIO().AddMousePosEvent(40.0f, top[2] + 5.0f);
+    for (int i = 0; i < 3; ++i) frame(table);
+    bool tooltip = false;
+    for (const ImGuiWindow* window : GImGui->Windows) {
+        tooltip = tooltip || (window->Active && (window->Flags & ImGuiWindowFlags_Tooltip));
+    }
+    CHECK(tooltip);
+    ImGui::GetIO().AddMousePosEvent(-1.0f, -1.0f);
+    frame(table);
+    return 0;
+}
+
 int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -406,6 +447,8 @@ int main() {
         result = flexAndReactive();
     if (result == 0)
         result = missingValues();
+    if (result == 0)
+        result = longValues();
     ImGui::DestroyContext();
     return result;
 }

@@ -267,6 +267,13 @@ rest are a background colour. NULL flags moved out of line in `AsyncTableWidget:
 | Idle frame, row selection, ms | 0.064 | 0.070 | 0.069-0.080 |
 | Load 1M rows of 3 columns, ms | 37 | 62 | 47-50 |
 
+## Long values
+
+A cell draws the first line of its value, at most 512 bytes, so every row is one line high (the
+clipper relies on that) and a huge value costs no more than a short one. Hovering a value that
+was cut, or is over 50 bytes, shows more of it: up to 30 lines or 4000 bytes. Copy, filter and
+edit use the whole value. Columns drawn by a custom renderer are that renderer's business.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

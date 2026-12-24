@@ -249,6 +249,23 @@ public:
     }
 
     static constexpr std::size_t kConfirmAbove = 100; // cells changed at once without asking
+    static constexpr std::size_t kCellBytes = 512;      // drawn in a cell
+    static constexpr std::size_t kTooltipBytes = 4000;  // shown on hovering one
+    static constexpr int kTooltipLines = 30;
+
+    // at most this many bytes, without splitting a UTF-8 character
+    static std::string_view Cut(std::string_view value, std::size_t bytes) {
+        if (value.size() <= bytes) return value;
+        while (bytes > 0 && (static_cast<unsigned char>(value[bytes]) & 0xC0) == 0x80) --bytes;
+        return value.substr(0, bytes);
+    }
+
+    // what a cell shows of a value: its first line, or as much of it as fits the limit.
+    // a row stays one line high and a huge value costs no more than a short one
+    static std::string_view CellLine(std::string_view value) {
+        const std::string_view line = Cut(value, kCellBytes);
+        return line.substr(0, line.find_first_of("\r\n"));
+    }
 
     bool Editing() const { return m_editor.Active(); }
 
@@ -522,6 +539,7 @@ private:
                 ImGui::SameLine(0.0f, 0.0f);
             }
             const float textTop = ImGui::GetCursorScreenPos().y;
+            std::string_view whole; // a value the cell does not show in full
             if (cellMode) {
                 CellInput(view, idx, row, position, col, rowChosen, background);
             }
@@ -532,13 +550,20 @@ private:
 
             } else if (!hooks.drawCell || !hooks.drawCell(source, row, col)) {
                 const std::string_view text = source.Text(row, col, m_scratch);
-                ImGui::TextUnformatted(text.data(), text.data() + text.size());
+                const std::string_view line = CellLine(text);
+                ImGui::TextUnformatted(line.data(), line.data() + line.size());
+                if (line.size() < text.size() || text.size() > 50) whole = text; // or cut off by the column
             }
+            bool onArrow = false;
             if (!edited && CanFollow(source, row, col)) {
                 const bool current = cellMode && idx == m_cursor.row && col == m_cursor.column;
                 if (current || Under(ImGui::GetCurrentTable()->Columns[col + m_offset], textTop)) {
-                    LinkButton(source, row, col, textTop);
+                    onArrow = LinkButton(source, row, col, textTop);
                 }
+            }
+            if (!whole.empty() && !onArrow && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+                Under(ImGui::GetCurrentTable()->Columns[col + m_offset], textTop)) {
+                ValueTooltip(whole);
             }
         }
 
@@ -561,7 +586,7 @@ private:
 
     // an arrow at the right edge of the cell. drawn and hit-tested by hand: it must not
     // move the layout cursor
-    void LinkButton(const GridSource& source, int row, int column, float textTop) {
+    bool LinkButton(const GridSource& source, int row, int column, float textTop) {
         const ImGuiTable* table = ImGui::GetCurrentTable();
         const float side = ImGui::GetTextLineHeight();
         const ImVec2 min(table->Columns[column + m_offset].WorkMaxX - side, textTop);
@@ -577,6 +602,22 @@ private:
             ImGui::SetTooltip("Go to %s", columns[column].linkTo.c_str());
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) Follow(source, row, column);
         }
+        return hovered;
+    }
+
+    static void ValueTooltip(std::string_view value) {
+        std::string_view shown = Cut(value, kTooltipBytes);
+        std::size_t end = shown.find('\n');
+        for (int line = 1; line < kTooltipLines && end != std::string_view::npos; ++line) {
+            end = shown.find('\n', end + 1);
+        }
+        if (end != std::string_view::npos) shown = shown.substr(0, end);
+        if (!ImGui::BeginTooltip()) return;
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35);
+        ImGui::TextUnformatted(shown.data(), shown.data() + shown.size());
+        if (shown.size() < value.size()) ImGui::TextDisabled("... %zu bytes in all", value.size());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
     }
 
     void RowSelectable(const GridView& view, int idx, int row, int position) {
@@ -667,7 +708,10 @@ private:
             std::string label = filter.column < static_cast<int>(columns.size()) ? columns[filter.column].header : "?";
             label += filter.null ? " is " : " = ";
             // a long value must not push the other filters off screen
-            label += filter.label.size() > 40 ? filter.label.substr(0, 37) + "..." : filter.label;
+            const std::string_view line = CellLine(filter.label);
+            label += line.size() > 40 || line.size() < filter.label.size()
+                         ? std::string(Cut(line, 37)) + "..."
+                         : std::string(line);
             label += "  x##value" + std::to_string(filter.column);
             if (i > 0) ImGui::SameLine();
             if (ImGui::SmallButton(label.c_str())) RemoveValueFilter(filter.column);
@@ -1243,7 +1287,8 @@ private:
         ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, m_editor.Conflicted() ? IM_COL32(150, 90, 20, 255)
                                                                                 : IM_COL32(50, 80, 130, 255));
         if (m_conflictOpen) { // waiting for an answer
-            ImGui::TextUnformatted(m_editor.Result().c_str());
+            const std::string_view line = CellLine(m_editor.Result());
+            ImGui::TextUnformatted(line.data(), line.data() + line.size());
             return;
         }
         const CellEditor::Outcome outcome = m_editor.Draw();
