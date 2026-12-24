@@ -257,9 +257,9 @@ public:
 
         // Row count display
         if (m_selectionEnabled && m_selection.Size > 0) {
-            ImGui::Text("%zu rows (%d selected)", m_visible.size(), m_selection.Size);
+            ImGui::Text("%d rows (%d selected)", m_visible.size(), m_selection.Size);
         } else {
-            ImGui::Text("%zu rows", m_visible.size());
+            ImGui::Text("%d rows", m_visible.size());
         }
 
         // Begin table
