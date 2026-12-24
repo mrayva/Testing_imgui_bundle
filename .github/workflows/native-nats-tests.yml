@@ -15,7 +15,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install native build tools
         run: |
@@ -28,11 +28,11 @@ jobs:
           VCPKG_ROOT: ${{ runner.temp }}/vcpkg
         run: |
           git clone --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
-          git -C "$VCPKG_ROOT" fetch --no-tags origin 4f326c4072038c8624c36a8ba5ed23f616adda53
+          git -C "$VCPKG_ROOT" fetch --no-tags origin 86ca3afa1af6ac43be1ecebd4245aa129a82b278
           "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
 
       - name: Cache vcpkg artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ runner.temp }}/vcpkg/downloads
@@ -42,7 +42,7 @@ jobs:
             vcpkg-${{ runner.os }}-
 
       - name: Install NATS server
-        run: go install github.com/nats-io/nats-server/v2@v2.14.3
+        run: go install github.com/nats-io/nats-server/v2@v2.15.4
 
       - name: Configure
         env:
