@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -50,6 +51,8 @@ struct GridQuery {
     std::vector<GridSort> sorts;
     std::string filter; // the filter box, as applied
     std::vector<ValueFilter> values;
+    int page = 0;     // from 0
+    int pageSize = 0; // 0: all rows
 };
 
 // a cell of a linking column that the user followed
@@ -63,6 +66,8 @@ struct CellLink {
 // immutable once published
 struct GridView {
     std::shared_ptr<const GridSource> source;
+    std::int64_t offset = 0;    // rows on the pages before this one
+    std::uint64_t answered = 0; // the query these rows are for
     std::shared_ptr<const std::vector<int>> order; // position -> source row; null: as is
     std::shared_ptr<const std::vector<int>> shown; // display index -> position; null: all
     std::string filter;
@@ -134,21 +139,61 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             m_source = std::move(source);
-            m_waiting = false;
+            if (m_waiting) Answered();
         }
         Build();
     }
 
     // the answer to a query: ignored when the user has asked for something else since
-    void SetSource(std::shared_ptr<const GridSource> source, std::uint64_t revision) {
+    // totalRows is for paging: how many rows the pages have between them, if known
+    void SetSource(std::shared_ptr<const GridSource> source, std::uint64_t revision,
+                   std::int64_t totalRows = -1) {
         std::lock_guard<std::mutex> build(m_buildMutex);
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             if (revision < m_queryRevision) return;
             m_source = std::move(source);
-            m_waiting = false;
+            m_totalRows = totalRows;
+            Answered();
         }
         Build();
+    }
+
+    // paging, for a grid with hooks.query: rows come a page at a time. asks for the
+    // first page straight away. 0 turns it off
+    void SetPageSize(int size) {
+        if (!hooks.query) return;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            size = std::max(0, size);
+            if (size == m_pageSize) return;
+            // stay with the rows now at the top
+            m_page = size > 0 ? static_cast<int>(static_cast<std::int64_t>(m_page) * m_pageSize / size) : 0;
+            m_pageSize = size;
+        }
+        SendQuery();
+    }
+
+    void GoToPage(int page) {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (m_pageSize == 0) return;
+            if (m_totalRows >= 0) page = std::min(page, LastPage());
+            page = std::max(0, page);
+            if (page == m_page) return;
+            m_page = page;
+        }
+        SendQuery();
+    }
+
+    int Page() const {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        return m_page;
+    }
+
+    int PageSize() const {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        return m_pageSize;
     }
 
     // true from a query until its rows arrive
@@ -231,10 +276,21 @@ public:
             RequestBuild();
         }
 
+        // the rows fell short of the page asked for, say after a delete
+        bool overrun = false;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            overrun = !m_waiting && m_pageSize > 0 && m_totalRows >= 0 && m_page > LastPage();
+        }
+        if (overrun) GoToPage(std::numeric_limits<int>::max());
+
         const std::shared_ptr<const GridView> view = View();
         const int size = view->size();
 
-        if (selectionEnabled && selection.Size > 0) {
+        const bool paged = PageSize() > 0;
+        if (paged) {
+            Pager(tableId, size);
+        } else if (selectionEnabled && selection.Size > 0) {
             ImGui::Text("%d rows (%d selected)", size, selection.Size);
         } else {
             ImGui::Text("%d rows", size);
@@ -331,6 +387,12 @@ public:
         // the shift-click anchor has to stay submitted when scrolled out of view
         if (multiSelect && multiSelect->RangeSrcItem >= 0 && multiSelect->RangeSrcItem < size) {
             clipper.IncludeItemByIndex(static_cast<int>(multiSelect->RangeSrcItem));
+        }
+        // another page: its top, and nothing selected on a page no longer shown
+        if (paged && view->answered != m_drawnAnswered) {
+            m_drawnAnswered = view->answered;
+            selection.Clear();
+            ImGui::SetScrollY(0.0f);
         }
         if (scrollToRow >= 0 && scrollToRow < size) {
             clipper.IncludeItemsByIndex(scrollToRow, scrollToRow + 1);
@@ -435,7 +497,7 @@ private:
             if (cellMode) {
                 NumberSelectable(view, idx);
             }
-            ImGui::TextDisabled("%d", idx + 1);
+            ImGui::TextDisabled("%lld", static_cast<long long>(view.offset + idx + 1));
         }
         for (int col = 0; col < columnCount; ++col) {
             // columns scrolled out of view or hidden cost nothing
@@ -1309,6 +1371,10 @@ private:
     // small tables at once; large ones, or a build already running, go to the worker
     void RequestBuild() {
         if (hooks.query) {
+            {
+                std::lock_guard<std::mutex> lock(m_stateMutex);
+                m_page = 0; // sorted or filtered anew: from the start
+            }
             SendQuery();
             return;
         }
@@ -1330,10 +1396,69 @@ private:
         GridQuery query;
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
-            query = {++m_queryRevision, m_sorts, m_filter, m_values};
+            query = {++m_queryRevision, m_sorts, m_filter, m_values, m_page, m_pageSize};
             m_waiting = true;
         }
         hooks.query(query);
+    }
+
+    // with m_stateMutex held: the rows just set are what was last asked for
+    void Answered() {
+        m_waiting = false;
+        m_answered = m_queryRevision;
+        m_pageStart = static_cast<std::int64_t>(m_page) * m_pageSize;
+    }
+
+    // with m_stateMutex held, and a known total
+    int LastPage() const {
+        return m_totalRows > 0 ? static_cast<int>((m_totalRows - 1) / m_pageSize) : 0;
+    }
+
+    void Pager(const char* tableId, int rows) {
+        int page, pageSize;
+        std::int64_t total;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            page = m_page;
+            pageSize = m_pageSize;
+            total = m_totalRows;
+        }
+        const int last = total >= 0 ? static_cast<int>(std::max<std::int64_t>(total - 1, 0) / pageSize) : -1;
+        // without a total, a full page means there may be another
+        const bool more = last >= 0 ? page < last : rows >= pageSize;
+        const auto button = [this](const char* label, bool enabled, int to) {
+            ImGui::BeginDisabled(!enabled);
+            if (ImGui::SmallButton(label)) GoToPage(to);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        };
+        ImGui::PushID(tableId);
+        button("<<", page > 0, 0);
+        button("<", page > 0, page - 1);
+        if (last >= 0) {
+            ImGui::Text("Page %d of %d (%lld rows)", page + 1, last + 1, static_cast<long long>(total));
+        } else {
+            ImGui::Text("Page %d", page + 1);
+        }
+        ImGui::SameLine();
+        button(">", more, page + 1);
+        button(">>", last >= 0 && more, last);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.0f));
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
+        const std::string current = std::to_string(pageSize);
+        if (ImGui::BeginCombo("##pagesize", current.c_str())) {
+            for (const int option : {10, 25, 50, 100, 200, 500}) {
+                if (ImGui::Selectable(std::to_string(option).c_str(), option == pageSize)) SetPageSize(option);
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Rows per page");
+        ImGui::PopStyleVar();
+        if (selectionEnabled && selection.Size > 0) {
+            ImGui::SameLine();
+            ImGui::Text("(%d selected)", selection.Size);
+        }
+        ImGui::PopID();
     }
 
     bool DropValueFilters() {
@@ -1351,6 +1476,8 @@ private:
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             next->source = m_source;
+            next->offset = m_pageStart;
+            next->answered = m_answered;
             next->filter = m_filter;
             next->values = m_values;
             next->filterGeneration = m_filterGeneration;
@@ -1433,6 +1560,11 @@ private:
     std::uint64_t m_sortGeneration = 0;
     std::uint64_t m_queryRevision = 0;
     bool m_waiting = false;
+    int m_page = 0, m_pageSize = 0;
+    std::int64_t m_totalRows = -1;
+    std::int64_t m_pageStart = 0; // of m_source in the whole
+    std::uint64_t m_answered = 0;
+    std::uint64_t m_drawnAnswered = 0;
 
     std::mutex m_buildMutex; // one build at a time
     mutable std::mutex m_viewMutex;

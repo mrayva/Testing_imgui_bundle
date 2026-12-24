@@ -15,7 +15,7 @@ public:
     LinkedTablesDemo() {
         const char* cities[] = {"Lisbon", "Oslo", "Kyoto", "Quito"};
         const char* names[] = {"Ada", "Brook", "Chen", "Dara", "Emil", "Fay", "Gus", "Hana"};
-        for (int i = 0; i < 8; ++i) m_customers.push_back({101 + i, names[i], cities[(i * 3) % 4]});
+        for (int i = 0; i < 240; ++i) m_customers.push_back({101 + i, names[i % 8], cities[(i * 3 + i / 8) % 4]});
 
         for (AsyncTableWidget* table : {&m_orders, &m_serverCustomers}) {
             table->EnableFilter(true);
@@ -45,7 +45,7 @@ public:
         m_serverCustomers.AddColumn("Name", 120.0f);
         m_serverCustomers.AddColumn("City", 120.0f);
         m_serverCustomers.SetQueryCallback([this](const GridQuery& query) { Answer(query); });
-        Answer({});
+        m_serverCustomers.SetPageSize(25); // asks for the first page
     }
 
     void Render() {
@@ -53,7 +53,7 @@ public:
         ImGui::TextUnformatted("Orders: the arrow on a customer number goes to that customer.");
         if (ImGui::BeginChild("orders", ImVec2(0, height))) m_orders.Render();
         ImGui::EndChild();
-        ImGui::TextUnformatted("Customers: sorted and filtered at the source (filter applies on Enter).");
+        ImGui::TextUnformatted("Customers: sorted, filtered and paged at the source (filter applies on Enter).");
         if (ImGui::BeginChild("customers", ImVec2(0, height))) m_serverCustomers.Render();
         ImGui::EndChild();
     }
@@ -67,7 +67,7 @@ private:
         }
     };
 
-    // what would be a WHERE and an ORDER BY
+    // what would be a WHERE, an ORDER BY and a LIMIT
     void Answer(const GridQuery& query) {
         std::vector<const Customer*> found;
         for (const Customer& customer : m_customers) {
@@ -87,12 +87,15 @@ private:
             }
             return false;
         });
+        const std::size_t first = std::min(found.size(), static_cast<std::size_t>(query.page) * query.pageSize);
+        const std::size_t end = std::min(found.size(), first + query.pageSize);
         std::vector<AsyncTableWidget::Row> rows;
-        for (const Customer* customer : found) {
+        for (std::size_t i = first; i < end; ++i) {
+            const Customer* customer = found[i];
             rows.push_back({{std::to_string(customer->id), customer->name, customer->city}});
             rows.back().selectionId = static_cast<std::uint64_t>(customer->id);
         }
-        m_serverCustomers.SetData(std::move(rows), query.revision);
+        m_serverCustomers.SetData(std::move(rows), query.revision, static_cast<std::int64_t>(found.size()));
     }
 
     std::vector<Customer> m_customers;
