@@ -31,7 +31,7 @@ include(FetchContent)
 FetchContent_Declare(
     imgui_bundle
     GIT_REPOSITORY https://github.com/pthom/imgui_bundle.git
-    GIT_TAG        5e3c9049a8abe3d6125af995cfdc6224eaf9d574
+    GIT_TAG        b56babf35d978a4dc7b94ff496ebf814a276cc24
 )
 
 # Enable FreeType for high-quality font rendering
@@ -82,14 +82,14 @@ set(BUILD_SQLITE3_CONNECTOR ON CACHE BOOL "" FORCE)
 FetchContent_Declare(
     sqlpp23
     GIT_REPOSITORY https://github.com/rbock/sqlpp23.git
-    GIT_TAG        4335893ead1480a5d7327a117a8ff0f8d096f5a3
+    GIT_TAG        fe28be1da87232df16bb89f9c19dad7fb375d119
 )
 set(MULTI_INDEX_LRU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(MULTI_INDEX_LRU_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     multi_index_lru
     GIT_REPOSITORY https://github.com/mrayva/multi_index_lru.git
-    GIT_TAG        2814322bc21c8393a4a506f935fcfafbb67e7a99
+    GIT_TAG        959abd86ecfb8cb353ccc565e95653557041286e
 )
 FetchContent_MakeAvailable(imgui_bundle sqlpp23 multi_index_lru)
 
@@ -100,7 +100,7 @@ if (KITCHEN_SINK_WITH_NATS_ASIO AND NOT EMSCRIPTEN)
     FetchContent_Declare(
         nats_asio
         GIT_REPOSITORY https://github.com/mrayva/nats_asio.git
-        GIT_TAG 36095e5c2ad5488b460d60e424f37be6404453ab
+        GIT_TAG 4a1a3998ceda8647d460abe1e54488e1e771090c
     )
     FetchContent_MakeAvailable(nats_asio)
 endif()

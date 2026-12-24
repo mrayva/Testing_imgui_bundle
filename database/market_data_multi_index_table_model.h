@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <any>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -212,7 +213,7 @@ public:
                     pushIfMatch(*it);
                 }
             } else {
-                for (auto it = boost::make_reverse_iterator(end); it != boost::make_reverse_iterator(begin); ++it) {
+                for (auto it = std::make_reverse_iterator(end); it != std::make_reverse_iterator(begin); ++it) {
                     pushIfMatch(*it);
                 }
             }
