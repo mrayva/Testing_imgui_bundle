@@ -193,7 +193,11 @@ static void PublishFlexbufferDemoFrame() {
                 builder.Map([&]() {
                     builder.Int("id", id);
                     builder.String("symbol", symbols[symbolIndex]);
-                    builder.String("venue", venues[venueIndex]);
+                    if (faker::number::integer(0, 7) == 0) {
+                        builder.Null("venue"); // shown as NULL
+                    } else {
+                        builder.String("venue", venues[venueIndex]);
+                    }
                     builder.Double("price", faker::number::decimal(10.0, 500.0));
                     builder.Bool("healthy", faker::number::integer(0, 9) != 0);
                 });
@@ -809,6 +813,7 @@ int main(int, char**) {
     g_asyncTable->AddColumn("Has Fun", 100.0f);
     g_asyncTable->EnableFilter(true);
     g_asyncTable->EnableCellSelection(true);
+    g_asyncTable->ShowRowNumbers(true);
 
     // Set refresh callback (Uses sqlpp23 directly with type erasure!)
     // Define a simple struct to hold typed data
@@ -907,6 +912,7 @@ int main(int, char**) {
     g_flexbufferTable->AddColumn("price", "Price", 100.0f);
     g_flexbufferTable->EnableFilter(true);
     g_flexbufferTable->EnableCellSelection(true);
+    g_flexbufferTable->ShowRowNumbers(true);
 #ifdef KITCHEN_SINK_WITH_NATS_ASIO
     g_natsAsioFlexbuffer = std::make_unique<db::NatsAsioFlexbufferTransport>(*g_flexbufferTable);
 #endif
@@ -943,6 +949,7 @@ int main(int, char**) {
     g_reactiveList->SetColumnWidths(60.0f, 120.0f, 120.0f);
     g_reactiveList->EnableFilter(true);
     g_reactiveList->EnableCellSelection(true);
+    g_reactiveList->ShowRowNumbers(true);
     g_reactiveList->SetElem1Formatter([](double v) {
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(2) << v;

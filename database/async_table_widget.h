@@ -95,6 +95,16 @@ public:
         // legacy display-index fallback for callers that do not set an ID.
         std::uint64_t selectionId = 0;
 
+        // columns with no value: shown as NULL, sorted last
+        std::vector<bool> nulls;
+        void SetNull(size_t column) {
+            if (column >= columns.size()) return;
+            nulls.resize(columns.size());
+            nulls[column] = true;
+            columns[column].clear();
+        }
+        bool IsNull(size_t column) const { return column < nulls.size() && nulls[column]; }
+
         Row() = default;
 
         explicit Row(size_t numColumns) : columns(numColumns) {}
@@ -210,7 +220,16 @@ private:
             return data.columns[col];
         }
 
+        bool IsNull(int row, int col) const override { return rows[row].IsNull(static_cast<size_t>(col)); }
+
+        // the raw value, not what a formatter makes of it
+        std::string_view Value(int row, int col, std::string&) const override {
+            const auto& cells = rows[row].columns;
+            return col < static_cast<int>(cells.size()) ? std::string_view(cells[col]) : std::string_view();
+        }
+
         bool Matches(int row, std::string_view filter) const override {
+
             for (const auto& cell : rows[row].columns) {
                 if (cell.find(filter) != std::string::npos) {
                     return true;
@@ -237,12 +256,20 @@ private:
             for (int s = 0; s < count; s++) {
                 (*keys)[s].reserve(rows.size());
                 for (const Row& row : rows) {
-                    (*keys)[s].push_back(m_owner.m_columns[specs[s].column].typedExtractor(row));
+                    // an extractor need not cope with a missing value
+                    (*keys)[s].push_back(row.IsNull(static_cast<size_t>(specs[s].column))
+                                             ? std::any{}
+                                             : m_owner.m_columns[specs[s].column].typedExtractor(row));
                 }
             }
-            return [keys, specs](int a, int b) {
+            return [this, keys, specs](int a, int b) {
                 for (size_t s = 0; s < specs.size(); s++) {
-                    const int cmp = CompareTypedValues((*keys)[s][a], (*keys)[s][b]);
+                    const auto column = static_cast<size_t>(specs[s].column);
+                    const int missing = int(rows[a].IsNull(column)) - int(rows[b].IsNull(column));
+                    const int cmp = missing != 0 ? missing
+                                    : rows[a].IsNull(column)
+                                        ? 0
+                                        : CompareTypedValues((*keys)[s][a], (*keys)[s][b]);
                     if (cmp != 0) {
                         return specs[s].ascending ? cmp < 0 : cmp > 0;
                     }
@@ -381,6 +408,8 @@ public:
      * @brief Enable row selection (single or multi)
      */
     void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    // a frozen column of row numbers; click one to select its row
+    void ShowRowNumbers(bool show = true) { m_grid.rowNumbers = show; }
     // cells and ranges with spreadsheet keys and copy, instead of whole rows
     void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
 

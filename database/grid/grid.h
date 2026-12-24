@@ -26,6 +26,15 @@ struct GridColumn {
     ImGuiTableColumnFlags flags = ImGuiTableColumnFlags_None;
 };
 
+// keeps the rows whose value in one column is this one
+struct ValueFilter {
+    int column = -1;
+    std::string value;
+    bool null = false;
+    std::string label; // as it was shown
+    bool operator==(const ValueFilter&) const = default;
+};
+
 // what a grid shows: a source, the order of its rows, and which of them pass the filter.
 // immutable once published
 struct GridView {
@@ -33,6 +42,8 @@ struct GridView {
     std::shared_ptr<const std::vector<int>> order; // position -> source row; null: as is
     std::shared_ptr<const std::vector<int>> shown; // display index -> position; null: all
     std::string filter;
+    std::vector<ValueFilter> values;    // and each of these
+    std::uint64_t filterGeneration = 0; // moves when filter or values do
     std::uint64_t sortGeneration = 0;
 
     int rows() const { return source ? source->RowCount() : 0; }
@@ -74,6 +85,8 @@ public:
     bool filterEnabled = false;
     bool selectionEnabled = false;
     bool cellSelection = false; // with selectionEnabled: cells and ranges, not whole rows
+    bool cellMenu = true;       // with selectionEnabled: copy and filter on right click
+    bool rowNumbers = false;    // a frozen first column; clicking a number selects the row
     int frozenColumns = 0;
     int frozenRows = 1;
     int scrollToRow = -1; // display index, on the next Render()
@@ -107,6 +120,41 @@ public:
         return m_sorts;
     }
 
+    // one filter per column; a new one replaces it
+    void AddValueFilter(ValueFilter filter) {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            std::erase_if(m_values, [&](const ValueFilter& f) { return f.column == filter.column; });
+            m_values.push_back(std::move(filter));
+            ++m_filterGeneration;
+        }
+        RequestBuild();
+    }
+
+    void RemoveValueFilter(int column) {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (!std::erase_if(m_values, [&](const ValueFilter& f) { return f.column == column; })) return;
+            ++m_filterGeneration;
+        }
+        RequestBuild();
+    }
+
+    void ClearValueFilters() {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (m_values.empty()) return;
+            m_values.clear();
+            ++m_filterGeneration;
+        }
+        RequestBuild();
+    }
+
+    std::vector<ValueFilter> ValueFilters() const {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        return m_values;
+    }
+
     // true while the worker is building a view
     bool Busy() const { return m_worker.Busy(); }
 
@@ -117,9 +165,11 @@ public:
             ImGui::SameLine();
             if (ImGui::Button("Clear")) {
                 m_filterBuffer[0] = '\0';
+                ClearValueFilters();
             }
             ImGui::PopID();
         }
+        FilterChips(tableId);
         if (StoreFilter(filterEnabled ? std::string_view(m_filterBuffer) : std::string_view())) {
             RequestBuild();
         }
@@ -137,8 +187,10 @@ public:
             hooks.status();
         }
 
-        const int columnCount = std::min(static_cast<int>(columns.size()), kMaxColumns);
+        m_offset = rowNumbers ? 1 : 0; // table column = grid column + this
+        const int columnCount = std::min(static_cast<int>(columns.size()), kMaxColumns - m_offset);
         if (columnCount < static_cast<int>(columns.size())) {
+
             ImGui::SameLine();
             ImGui::TextDisabled("(first %d of %d columns)", columnCount, static_cast<int>(columns.size()));
         }
@@ -147,17 +199,30 @@ public:
         const float footerHeight =
             footer ? ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2 : 0.0f;
         if (columnCount == 0 ||
-            !ImGui::BeginTable(tableId, columnCount, flags, ImVec2(0.0f, footer ? -footerHeight : 0.0f))) {
+            !ImGui::BeginTable(tableId, columnCount + m_offset, flags, ImVec2(0.0f, footer ? -footerHeight : 0.0f))) {
             return;
         }
 
+        if (rowNumbers) {
+            ImGui::TableSetupColumn("##rownumbers", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize |
+                                                        ImGuiTableColumnFlags_NoHeaderLabel |
+                                                        ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_NoReorder |
+                                                        ImGuiTableColumnFlags_NoHide);
+        }
         for (int col = 0; col < columnCount; ++col) {
             ImGui::TableSetupColumn(columns[col].header.c_str(), columns[col].flags, columns[col].width);
         }
-        ImGui::TableSetupScrollFreeze(frozenColumns, frozenRows);
+        ImGui::TableSetupScrollFreeze(frozenColumns + m_offset, frozenRows);
         ImGui::TableHeadersRow();
+        if (rowNumbers && ImGui::TableSetColumnIndex(0)) {
+            // as wide as the last number, so it does not grow while scrolling
+            char widest[16];
+            std::snprintf(widest, sizeof(widest), "%d", view->rows());
+            ImGui::Dummy(ImVec2(std::max(ImGui::CalcTextSize(widest).x, 20.0f), 0.0f));
+        }
         ReadSortClicks();
 
+        const bool popupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         const bool rowSelection = selectionEnabled && !cellSelection;
         const bool cellMode = selectionEnabled && cellSelection;
         if (cellMode) {
@@ -171,22 +236,23 @@ public:
                                                       ImGuiMultiSelectFlags_BoxSelect1d,
                                                   selection.Size, size);
             // sorting and filtering move rows, so the shift-click anchor index means nothing
-            if (view->sortGeneration != m_drawnSortGeneration || view->filter != m_drawnFilter) {
+            if (view->sortGeneration != m_drawnSortGeneration || view->filterGeneration != m_drawnFilterGeneration) {
                 multiSelect->RangeSrcReset = true;
                 m_drawnSortGeneration = view->sortGeneration;
-                m_drawnFilter = view->filter;
+                m_drawnFilterGeneration = view->filterGeneration;
             }
             Apply(*view, *multiSelect);
         }
 
         ImGuiListClipper clipper;
         // past 2^23 pixels a float cannot place rows exactly and the clipper asserts
-        // while measuring one, so very large tables reuse the height measured earlier
+        // while measuring one. very large tables, or a view still scrolled that far when
+        // fewer rows arrive, reuse the height measured earlier
         const float fontSize = ImGui::GetFontSize();
         const bool measured = m_rowFontSize == fontSize;
         const float rowHeight =
             measured ? m_rowHeight : ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2;
-        const bool huge = size * rowHeight > 8388608.0f && (measured || ImGui::GetScrollY() > 4194304.0f);
+        const bool huge = (measured && size * rowHeight > 8388608.0f) || ImGui::GetScrollY() > 4194304.0f;
         clipper.Begin(size, huge ? rowHeight : -1.0f);
         // the shift-click anchor has to stay submitted when scrolled out of view
         if (multiSelect && multiSelect->RangeSrcItem >= 0 && multiSelect->RangeSrcItem < size) {
@@ -219,7 +285,7 @@ public:
             EndCells(*view);
         }
         if (selectionEnabled) {
-            HandleKeys(*view);
+            HandleKeys(*view, popupOpen);
         }
         std::vector<FooterCell> cells;
         ImRect bounds;
@@ -227,7 +293,7 @@ public:
             const ImGuiTable* table = ImGui::GetCurrentTable();
             bounds = table->OuterRect;
             for (int col = 0; col < columnCount; ++col) {
-                const ImGuiTableColumn& column = table->Columns[col];
+                const ImGuiTableColumn& column = table->Columns[col + m_offset];
                 if (column.IsEnabled) {
                     cells.push_back({col, column.WorkMinX, column.ClipRect.Min.x, column.ClipRect.Max.x});
                 }
@@ -278,9 +344,22 @@ private:
 
         const bool cellMode = selectionEnabled && cellSelection;
         bool needSelectable = selectionEnabled && !cellSelection;
+        if (rowNumbers && ImGui::TableSetColumnIndex(0)) {
+            if (needSelectable) {
+                needSelectable = false;
+                RowSelectable(view, idx, row, position);
+                ImGui::SameLine(0.0f, 0.0f);
+            }
+            if (cellMode) {
+                NumberSelectable(view, idx);
+                ImGui::SameLine(0.0f, 0.0f);
+            }
+            ImGui::TextDisabled("%d", idx + 1);
+        }
         for (int col = 0; col < columnCount; ++col) {
             // columns scrolled out of view or hidden cost nothing
-            const bool visible = ImGui::TableSetColumnIndex(col);
+            const bool visible = ImGui::TableSetColumnIndex(col + m_offset);
+
             const bool scrollTarget =
                 cellMode && m_scrollToCursor && idx == m_cursor.row && col == m_cursor.column;
             if (!visible && !scrollTarget) {
@@ -300,15 +379,16 @@ private:
                 CellSelectable(view, idx, row, position, col);
                 ImGui::SameLine(0.0f, 0.0f);
             }
-            if (!hooks.drawCell || !hooks.drawCell(source, row, col)) {
-
+            if (source.IsNull(row, col)) {
+                ImGui::TextDisabled("NULL");
+            } else if (!hooks.drawCell || !hooks.drawCell(source, row, col)) {
                 const std::string_view text = source.Text(row, col, m_scratch);
                 ImGui::TextUnformatted(text.data(), text.data() + text.size());
             }
         }
 
         if (!selectionEnabled) {
-            RowMenu(source, idx, row, position);
+            RowMenu(source, idx, row, position, -1);
         }
     }
 
@@ -319,19 +399,74 @@ private:
         std::snprintf(label, sizeof(label), "##row%d", idx);
         ImGui::Selectable(label, selected,
                           ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
-        RowMenu(*view.source, idx, row, position);
+        // the row spans every column: note which one the menu was opened on
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::IsItemHovered()) {
+            m_menuColumn = ImGui::TableGetHoveredColumn() - m_offset;
+        }
+        RowMenu(*view.source, idx, row, position, -1);
     }
 
-    void RowMenu(const GridSource& source, int idx, int row, int position) {
-        if (!hooks.rowMenu) {
+    // column -1: the one under the mouse when a whole row's menu opened
+    void RowMenu(const GridSource& source, int idx, int row, int position, int column) {
+        const bool builtIn = selectionEnabled && cellMenu;
+        if (!hooks.rowMenu && !builtIn) {
             return;
         }
-        char id[32];
-        std::snprintf(id, sizeof(id), "ctx##%d", idx);
+        // tied to the row's id: the menu must not move on to whatever lands here next
+        char id[64];
+        std::snprintf(id, sizeof(id), "ctx##%llu_%d_%d", static_cast<unsigned long long>(source.RowId(row)), idx, column);
         if (ImGui::BeginPopupContextItem(id)) {
-            hooks.rowMenu(source, row, position);
+            if (builtIn) {
+                CellMenuItems(source, row, column >= 0 ? column : m_menuColumn);
+                if (hooks.rowMenu) ImGui::Separator();
+            }
+            if (hooks.rowMenu) hooks.rowMenu(source, row, position);
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
+    }
+
+    void CellMenuItems(const GridSource& source, int row, int column) {
+        const bool cell = column >= 0 && column < static_cast<int>(columns.size());
+        std::string scratch;
+        if (ImGui::MenuItem("Copy cell", nullptr, false, cell)) {
+            const std::string value(source.IsNull(row, column) ? std::string_view() : source.Text(row, column, scratch));
+            ImGui::SetClipboardText(value.c_str());
+        }
+        if (ImGui::MenuItem("Copy row")) {
+            std::string csv;
+            const int count = std::min(static_cast<int>(columns.size()), kMaxColumns);
+            for (int col = 0; col < count; ++col) {
+                if (col > 0) csv += ',';
+                if (!source.IsNull(row, col)) AppendCsv(csv, source.Text(row, col, scratch));
+            }
+            ImGui::SetClipboardText(csv.c_str());
+        }
+        if (ImGui::MenuItem("Filter by value", nullptr, false, cell)) {
+            ValueFilter filter{column, {}, source.IsNull(row, column), "NULL"};
+            if (!filter.null) {
+                filter.label = source.Text(row, column, scratch);
+                filter.value = source.Value(row, column, scratch);
+            }
+            AddValueFilter(std::move(filter));
+        }
+    }
+
+    void FilterChips(const char* tableId) {
+        const std::vector<ValueFilter> values = ValueFilters();
+        if (values.empty()) return;
+        ImGui::PushID(tableId);
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            const ValueFilter& filter = values[i];
+            std::string label = filter.column < static_cast<int>(columns.size()) ? columns[filter.column].header : "?";
+            label += filter.null ? " is " : " = ";
+            // a long value must not push the other filters off screen
+            label += filter.label.size() > 40 ? filter.label.substr(0, 37) + "..." : filter.label;
+            label += "  x##value" + std::to_string(filter.column);
+            if (i > 0) ImGui::SameLine();
+            if (ImGui::SmallButton(label.c_str())) RemoveValueFilter(filter.column);
+        }
+        ImGui::PopID();
     }
 
     // ---- row selection ----
@@ -391,12 +526,12 @@ private:
     // carry the block over to a view other than the one it was made in
     void Follow(const GridView& view) {
         const bool sameOrder =
-            view.sortGeneration == m_rangeSortGeneration && view.filter == m_rangeFilter;
+            view.sortGeneration == m_rangeSortGeneration && view.filterGeneration == m_rangeFilterGeneration;
         const auto stays = [&](const Cell& cell) {
             return cell.row < view.size() && IdAt(view, cell.row) == cell.id;
         };
         m_rangeSortGeneration = view.sortGeneration;
-        m_rangeFilter = view.filter;
+        m_rangeFilterGeneration = view.filterGeneration;
         m_dragging = false;
         if (sameOrder && stays(m_anchor) && stays(m_cursor)) {
             m_rangeChanged = true; // rows in between may be different ones
@@ -420,9 +555,9 @@ private:
     void BeginCells(const GridView& view, int columnCount) {
         const ImGuiTable* table = ImGui::GetCurrentTable();
         m_shownColumns.clear();
-        for (int order = 0; order < columnCount; ++order) {
+        for (int order = m_offset; order < columnCount + m_offset; ++order) {
             const int column = table->DisplayOrderToIndex[order];
-            if (table->Columns[column].IsEnabled) m_shownColumns.push_back(column);
+            if (table->Columns[column].IsEnabled) m_shownColumns.push_back(column - m_offset);
         }
         if (selection.Revision() != m_rangeRevision) {
             DropRange(); // the caller changed the selection
@@ -430,7 +565,7 @@ private:
         }
         if (HasRange() && m_rangeSource != view.source.get()) {
             Follow(view);
-        } else if (HasRange() && (view.sortGeneration != m_rangeSortGeneration || view.filter != m_rangeFilter)) {
+        } else if (HasRange() && (view.sortGeneration != m_rangeSortGeneration || view.filterGeneration != m_rangeFilterGeneration)) {
             Follow(view);
         }
         m_rangeSource = view.source.get();
@@ -442,7 +577,7 @@ private:
         m_cursor = {idx, column, IdAt(view, idx)};
         if (!extend || m_anchor.row < 0) m_anchor = m_cursor;
         m_rangeSortGeneration = view.sortGeneration;
-        m_rangeFilter = view.filter;
+        m_rangeFilterGeneration = view.filterGeneration;
         m_rangeChanged = true;
     }
 
@@ -465,25 +600,24 @@ private:
         ImGui::Selectable(label, selected, ImGuiSelectableFlags_AllowOverlap);
         ImGui::PopItemFlag();
 
-        const ImGuiTableColumn& bounds = table->Columns[column];
+        const ImGuiTableColumn& bounds = table->Columns[column + m_offset];
         const float top = textTop - ImGui::GetStyle().CellPadding.y;
         const float bottom = textTop + ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y;
-        const ImVec2 mouse = ImGui::GetMousePos();
-        const bool under = mouse.x >= bounds.MinX && mouse.x < bounds.MaxX && mouse.y >= top &&
-                           mouse.y < bottom && table->InnerClipRect.Contains(mouse) &&
-                           ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        const bool under = Under(bounds, textTop);
 
         if (under && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             MoveTo(view, idx, column, ImGui::GetIO().KeyShift);
             m_dragging = true;
+            m_draggingRows = false;
             m_cellClicked = true;
-        } else if (under && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
+                   Under(bounds, textTop, ImGuiHoveredFlags_AllowWhenBlockedByPopup)) {
             if (!InRange(idx, column)) MoveTo(view, idx, column, false);
             m_cellClicked = true;
-        } else if (under && m_dragging && (m_cursor.row != idx || m_cursor.column != column)) {
+        } else if (under && m_dragging && !m_draggingRows && (m_cursor.row != idx || m_cursor.column != column)) {
             MoveTo(view, idx, column, true);
         }
-        RowMenu(*view.source, idx * 512 + column, row, position);
+        RowMenu(*view.source, idx, row, position, column);
 
         if (m_scrollToCursor && idx == m_cursor.row && column == m_cursor.column) {
             const ImRect& clip = table->InnerClipRect;
@@ -494,10 +628,11 @@ private:
                 ImGui::SetScrollY(ImGui::GetScrollY() + (bottom - clip.Max.y));
             }
             if (flags & ImGuiTableFlags_ScrollX) {
-                float left = clip.Min.x; // or the right edge of the frozen columns
+                // or the right edge of the frozen columns
+                float left = rowNumbers ? std::max(clip.Min.x, table->Columns[0].MaxX) : clip.Min.x;
                 const int slot = Slot(column);
                 for (int i = 0; i < std::min(frozenColumns, slot); ++i) {
-                    left = std::max(left, table->Columns[m_shownColumns[i]].MaxX);
+                    left = std::max(left, table->Columns[m_shownColumns[i] + m_offset].MaxX);
                 }
                 if (slot >= frozenColumns && bounds.MinX < left) {
                     ImGui::SetScrollX(ImGui::GetScrollX() + (bounds.MinX - left));
@@ -506,6 +641,46 @@ private:
                 }
             }
             m_scrollToCursor = false;
+        }
+    }
+
+    // is the mouse over this column of the row whose text starts at textTop
+    static bool Under(const ImGuiTableColumn& bounds, float textTop, ImGuiHoveredFlags extra = 0) {
+        const ImGuiTable* table = ImGui::GetCurrentTable();
+        const ImVec2 mouse = ImGui::GetMousePos();
+        const float padding = ImGui::GetStyle().CellPadding.y;
+        return mouse.x >= bounds.MinX && mouse.x < bounds.MaxX && mouse.y >= textTop - padding &&
+               mouse.y < textTop + ImGui::GetTextLineHeight() + padding && table->InnerClipRect.Contains(mouse) &&
+               ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem | extra);
+    }
+
+    // the whole row, from the anchor's row when extending
+    void SelectRow(const GridView& view, int idx, bool extend) {
+        if (m_shownColumns.empty()) return;
+        if (extend && m_anchor.row >= 0) {
+            m_anchor.column = m_shownColumns.front();
+        } else {
+            MoveTo(view, idx, m_shownColumns.front(), false);
+        }
+        MoveTo(view, idx, m_shownColumns.back(), true);
+    }
+
+    void NumberSelectable(const GridView& view, int idx) {
+        const float textTop = ImGui::GetCursorScreenPos().y;
+        char label[32];
+        std::snprintf(label, sizeof(label), "##number%d", idx);
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+        ImGui::Selectable(label, false, ImGuiSelectableFlags_AllowOverlap);
+        ImGui::PopItemFlag();
+        if (!Under(ImGui::GetCurrentTable()->Columns[0], textTop)) return;
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            SelectRow(view, idx, ImGui::GetIO().KeyShift);
+            m_dragging = m_draggingRows = true;
+            m_cellClicked = true;
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            m_cellClicked = true;
+        } else if (m_dragging && m_draggingRows && m_cursor.row != idx) {
+            SelectRow(view, idx, true);
         }
     }
 
@@ -533,12 +708,12 @@ private:
     // ---- keyboard ----
 
     // inside the table window: it has the keyboard after a press on it
-    void HandleKeys(const GridView& view) {
+    void HandleKeys(const GridView& view, bool popupOpen) {
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             m_hasKeyboard = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
                             ImGui::GetCurrentTable()->OuterRect.Contains(ImGui::GetMousePos());
         }
-        if (cellSelection && m_hasKeyboard && !ImGui::GetIO().WantTextInput) {
+        if (cellSelection && m_hasKeyboard && !popupOpen && !ImGui::GetIO().WantTextInput) {
             HandleCellKeys(view);
         }
         if (cellSelection && m_rangeChanged) {
@@ -549,7 +724,7 @@ private:
             }
             m_rangeRevision = selection.Revision();
         }
-        if (m_hasKeyboard && !ImGui::GetIO().WantTextInput &&
+        if (m_hasKeyboard && !popupOpen && !ImGui::GetIO().WantTextInput &&
             ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) {
             Copy(view);
         }
@@ -606,6 +781,10 @@ private:
         out += '"';
     }
 
+    static std::string_view CopyText(const GridSource& source, int row, int col, std::string& scratch) {
+        return source.IsNull(row, col) ? std::string_view() : source.Text(row, col, scratch);
+    }
+
     // cells: one cell as it is, a block as CSV. rows: a header line and tab-separated rows
     void Copy(const GridView& view) {
         std::string out;
@@ -618,7 +797,7 @@ private:
             for (int idx = top; idx <= bottom; ++idx) {
                 const int row = view.Row(view.Position(idx));
                 for (int slot = std::min(a, b); slot <= std::max(a, b); ++slot) {
-                    const std::string_view text = view.source->Text(row, m_shownColumns[slot], scratch);
+                    const std::string_view text = CopyText(*view.source, row, m_shownColumns[slot], scratch);
                     if (one) {
                         out += text;
                         continue;
@@ -641,7 +820,7 @@ private:
                 if (!selection.Contains(view.source->RowId(row))) continue;
                 for (int col = 0; col < columnCount; ++col) {
                     if (col > 0) out += '\t';
-                    out += view.source->Text(row, col, scratch);
+                    out += CopyText(*view.source, row, col, scratch);
                 }
                 out += '\n';
             }
@@ -657,7 +836,7 @@ private:
         GridSort sorts[kMaxSorts];
         const int count = std::min(specs->SpecsCount, kMaxSorts);
         for (int i = 0; i < count; ++i) {
-            sorts[i] = {specs->Specs[i].ColumnIndex,
+            sorts[i] = {specs->Specs[i].ColumnIndex - m_offset,
                         specs->Specs[i].SortDirection == ImGuiSortDirection_Ascending};
         }
         // a new table reports "no sort": that must not undo one set in code
@@ -685,6 +864,7 @@ private:
             return false;
         }
         m_filter = filter;
+        ++m_filterGeneration;
         return true;
     }
 
@@ -711,6 +891,8 @@ private:
             std::lock_guard<std::mutex> lock(m_stateMutex);
             next->source = m_source;
             next->filter = m_filter;
+            next->values = m_values;
+            next->filterGeneration = m_filterGeneration;
             next->sortGeneration = m_sortGeneration;
             sorts = m_sorts;
         }
@@ -729,15 +911,17 @@ private:
             });
         }
 
-        if (next->source && !next->filter.empty()) {
-            if (sameOrder && previous->filter == next->filter) {
+        if (next->source && (!next->filter.empty() || !next->values.empty())) {
+            if (sameOrder && previous->filterGeneration == next->filterGeneration) {
                 next->shown = previous->shown;
             } else {
                 Guarded([&] {
                     auto shown = std::make_shared<std::vector<int>>();
                     const int rows = next->rows();
+                    std::string scratch;
                     for (int position = 0; position < rows; ++position) {
-                        if (next->source->Matches(next->Row(position), next->filter)) {
+                        if (Passes(*next, next->Row(position), scratch)) {
+
                             shown->push_back(position);
                         }
                     }
@@ -749,6 +933,15 @@ private:
         std::shared_ptr<const GridView> published = std::move(next);
         std::lock_guard<std::mutex> lock(m_viewMutex);
         m_view.swap(published);
+    }
+
+    static bool Passes(const GridView& view, int row, std::string& scratch) {
+        const GridSource& source = *view.source;
+        for (const ValueFilter& filter : view.values) {
+            if (source.IsNull(row, filter.column) != filter.null) return false;
+            if (!filter.null && source.Value(row, filter.column, scratch) != filter.value) return false;
+        }
+        return view.filter.empty() || source.Matches(row, view.filter);
     }
 
     template <typename Fn>
@@ -771,6 +964,8 @@ private:
     mutable std::mutex m_stateMutex;
     std::shared_ptr<const GridSource> m_source;
     std::string m_filter;
+    std::vector<ValueFilter> m_values;
+    std::uint64_t m_filterGeneration = 0;
     std::vector<GridSort> m_sorts;
     std::uint64_t m_sortGeneration = 0;
 
@@ -782,7 +977,10 @@ private:
     char m_filterBuffer[256] = "";
     std::string m_scratch;
     std::uint64_t m_drawnSortGeneration = 0;
-    std::string m_drawnFilter;
+    std::uint64_t m_drawnFilterGeneration = 0;
+    int m_offset = 0;      // table columns before the grid's first
+    int m_menuColumn = -1; // where a row's menu was opened
+    bool m_draggingRows = false;
     bool m_headerHasSort = false;
     float m_rowHeight = 0.0f; // of m_rowFontSize
     float m_rowFontSize = 0.0f;
@@ -791,7 +989,7 @@ private:
     std::vector<int> m_shownColumns; // as on screen, left to right
     const void* m_rangeSource = nullptr;
     std::uint64_t m_rangeSortGeneration = 0;
-    std::string m_rangeFilter;
+    std::uint64_t m_rangeFilterGeneration = 0;
     std::uint64_t m_rangeRevision = 0;
     bool m_rangeChanged = false;
     bool m_dragging = false;
@@ -803,3 +1001,4 @@ private:
 };
 
 } // namespace db
+

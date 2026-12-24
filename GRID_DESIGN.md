@@ -1,6 +1,6 @@
 # Shared grid: design proposal
 
-Status: design accepted. Phases 1 to 3 are implemented (results below).
+Status: design accepted. Phases 1 to 4 are implemented (results below).
 
 Scope: the GUI only (speed and features of the table/grid). Database work
 (`libdearsql`: engines, schema, queries) is out.
@@ -181,6 +181,25 @@ Selected ids are 64-bit and kept sorted.
 
 Also fixed: a table of about a million rows aborted when scrolled to the bottom (an ImGui
 clipper assertion, from float precision). This was there since phase 1.
+
+## Phase 4 results
+
+- `Grid::rowNumbers` (`ShowRowNumbers()`): a frozen column numbering the rows as shown.
+  Clicking a number selects the row; shift-click or dragging extends.
+- `GridSource::IsNull()`: the cell shows a muted NULL, copies as empty, sorts last when
+  ascending, and is not handed to typed extractors. `AsyncTableWidget::Row::SetNull()`;
+  FlexBuffers rows treat a missing key or null as NULL. The reactive list has typed
+  columns with no missing values.
+- With selection on, right-click offers Copy cell, Copy row (CSV) and Filter by value,
+  then the widget's own items (`Grid::cellMenu` turns the built-in ones off).
+- Value filters compare the raw value from `GridSource::Value()`, combine with each other
+  and with the filter box, one per column, and show as chips that remove them.
+
+At 1M rows: idle frame 0.03 ms with row numbers; applying a value filter costs the UI
+thread 0.07 ms and the rows are ready in 20 ms.
+
+Also fixed: the clipper assertion could still fire when a very large table, scrolled far
+down, was given few rows.
 
 ## To decide
 

@@ -148,6 +148,8 @@ public:
 
     void EnableFilter(bool enable = true)    { m_grid.filterEnabled = enable; }
     void EnableSelection(bool enable = true) { m_grid.selectionEnabled = enable; }
+    // a frozen column of row numbers; click one to select its row
+    void ShowRowNumbers(bool show = true) { m_grid.rowNumbers = show; }
     // cells and ranges with spreadsheet keys and copy, instead of whole rows
     void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
     void SetTableFlags(ImGuiTableFlags flags) { m_grid.flags = flags; }
@@ -355,6 +357,18 @@ private:
 
         std::string_view Text(int row, int col, std::string& scratch) const override {
             scratch = Shown(row)[col];
+            return scratch;
+        }
+
+        // formats the one column, so it is safe off the UI thread
+        std::string_view Value(int row, int col, std::string& scratch) const override {
+            const Values& v = rows[row];
+            switch (col) {
+                case 0: scratch = m_owner.FormatId(v.id); break;
+                case 1: scratch = m_owner.FormatElem1(v.elem1); break;
+                case 2: scratch = m_owner.FormatElem2(v.elem2); break;
+                default: scratch.clear(); break;
+            }
             return scratch;
         }
 
