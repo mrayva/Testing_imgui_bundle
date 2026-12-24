@@ -261,6 +261,11 @@ if (BUILD_TESTING AND NOT EMSCRIPTEN)
     target_link_libraries(table_refresh_race_test PRIVATE imgui flatbuffers::flatbuffers reaction::reaction)
     set_tests_properties(market_data_range_test PROPERTIES TIMEOUT 20)
 
+    add_executable(foo_updates_test tests/foo_updates_test.cpp)
+    target_include_directories(foo_updates_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(foo_updates_test PRIVATE SQLite::SQLite3 sqlpp23 sqlpp23_sqlite3)
+    add_test(NAME foo_updates_test COMMAND foo_updates_test)
+
     add_executable(benchmark_async_table_paths tests/benchmark_async_table_paths.cpp)
     target_include_directories(benchmark_async_table_paths PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(benchmark_async_table_paths PRIVATE imgui SQLite::SQLite3 sqlpp23_sqlite3 multi_index_lru::multi_index_lru)

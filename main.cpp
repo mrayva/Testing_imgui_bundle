@@ -21,9 +21,11 @@
 #include <mutex>
 #include <memory>
 #include <condition_variable>
+#include <future>
 #include <sqlpp23/sqlpp23.h>
 #include "database/database_manager.h"
 #include "database/schemas/table_foo.h"
+#include "database/foo_updates.h"
 #include "database/async_table_widget.h"
 #include "database/foo_multi_index_table_model.h"
 #include "database/flexbuffer_table_widget.h"
@@ -52,6 +54,9 @@ static std::condition_variable g_refreshCV;
 
 // Shared next_id for inserting rows into foo table
 static int g_nextFooId = 100;
+
+// "Update Rows" in flight; yields the error text, empty on success
+static std::future<std::string> g_rowUpdate;
 
 // NATS State
 static NatsClient g_natsClient;
@@ -202,11 +207,37 @@ static void PublishFlexbufferDemoFrame() {
     ++sequence;
 }
 
+static std::string UpdateFooRowsJob(std::size_t start, std::size_t step) {
+    try {
+        db::UpdateEveryNthFooRow(DatabaseManager::Get().GetConnection(), start, step, [] {
+            std::string name(faker::person::fullName());
+            const bool hasFun = faker::number::integer(0, 1) == 1;
+            return std::pair(std::move(name), hasFun);
+        });
+        return {};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
+static void PollRowUpdate() {
+    if (!g_rowUpdate.valid() ||
+        g_rowUpdate.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) {
+        return;
+    }
+    if (const std::string error = g_rowUpdate.get(); !error.empty()) {
+        PushUiError("Update Rows failed: " + error);
+        PushStatusLine(g_dbStatusLog, "Update Rows failed: " + error);
+    }
+    RequestRefresh();
+}
+
 void Gui() {
     auto& io = ImGui::GetIO();
 #ifdef __EMSCRIPTEN__
     RunDueRefreshes();
 #endif
+    PollRowUpdate();
     if (g_flexbufferTable) {
         g_flexbufferTable->Sync();
     }
@@ -353,29 +384,19 @@ void Gui() {
                 if (updateStartRow < 0) updateStartRow = 0;
                 if (updateStartRow > 10000) updateStartRow = 10000;
                 ImGui::SameLine();
+                ImGui::BeginDisabled(g_rowUpdate.valid());
                 if (ImGui::Button("Update Rows")) {
-                    try {
-                        auto& conn = DatabaseManager::Get().GetConnection();
-                        // Select all IDs
-                        std::vector<int64_t> ids;
-                        for (const auto& row : conn(sqlpp::select(test_db::foo.Id).from(test_db::foo))) {
-                            ids.push_back(row.Id);
-                        }
-                        // Update every Nth row starting from startRow index
-                        for (int i = updateStartRow; i < static_cast<int>(ids.size()); i += updateModN) {
-                            auto id = ids[i];
-                            auto name = std::string(faker::person::fullName());
-                            bool hasFun = faker::number::integer(0, 1) == 1;
-                            conn(sqlpp::update(test_db::foo)
-                                .set(test_db::foo.Name = name, test_db::foo.HasFun = hasFun)
-                                .where(test_db::foo.Id == id));
-                        }
-                    } catch (const std::exception& e) {
-                        PushUiError("Update Rows failed", e);
-                        PushStatusLine(g_dbStatusLog, std::string("Update Rows failed: ") + e.what());
-                    }
-                    RequestRefresh();
+                    // the web build has no threads, so it runs on the next poll
+#ifdef __EMSCRIPTEN__
+                    constexpr auto policy = std::launch::deferred;
+#else
+                    constexpr auto policy = std::launch::async;
+#endif
+                    g_rowUpdate = std::async(policy, UpdateFooRowsJob,
+                                             static_cast<std::size_t>(updateStartRow),
+                                             static_cast<std::size_t>(updateModN));
                 }
+                ImGui::EndDisabled();
 
                 ImGui::Separator();
 
@@ -548,6 +569,7 @@ void Gui() {
                         try {
                             db.GetConnection()(
                                 "CREATE TABLE IF NOT EXISTS foo (id BIGINT, name TEXT, has_fun BOOLEAN)");
+                            db::EnsureFooIdIndex(db.GetConnection());
                             db.GetConnection()(sqlpp::insert_into(test_db::foo)
                                                    .set(test_db::foo.Id = 1, test_db::foo.Name = "Initial User",
                                                         test_db::foo.HasFun = true));
@@ -766,6 +788,7 @@ int main(int, char**) {
     // Create table and seed data directly (no repository needed!)
     try {
         g_dbManager.GetConnection()("CREATE TABLE IF NOT EXISTS foo (id BIGINT, name TEXT, has_fun BOOLEAN)");
+        db::EnsureFooIdIndex(g_dbManager.GetConnection());
 
         // Seed initial data using sqlpp23 + faker
         for (int i = 1; i <= 5; i++) {
@@ -1023,6 +1046,9 @@ int main(int, char**) {
     ImmApp::Run(runnerParams, addOnsParams);
 
     // Shutdown: stop background threads and clean up
+    if (g_rowUpdate.valid()) {
+        g_rowUpdate.wait();
+    }
     g_refreshRunning = false;
     g_refreshCV.notify_one();
     if (g_refreshThread.joinable()) {
