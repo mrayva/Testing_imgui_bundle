@@ -416,6 +416,15 @@ public:
     void SetRemoveRowsCallback(std::function<std::string(const std::vector<std::uint64_t>&)> remove) {
         m_grid.hooks.removeRows = std::move(remove);
     }
+    // "Go to ..." on columns with Column(i).linkTo set
+    void SetLinkCallback(std::function<void(const CellLink&)> follow) { m_grid.hooks.follow = std::move(follow); }
+    // sort and filter outside the widget: it reports what is wanted, and shows what
+    // SetData(rows, query.revision) brings, as ordered there. set before use
+    void SetQueryCallback(std::function<void(const GridQuery&)> query) { m_grid.hooks.query = std::move(query); }
+    bool IsWaiting() const { return m_grid.Waiting(); }
+    void AddValueFilter(ValueFilter filter) { m_grid.AddValueFilter(std::move(filter)); }
+    void ClearValueFilters() { m_grid.ClearValueFilters(); }
+
     // read-only, nullable, date or a list of choices
     GridColumn& Column(size_t index) { return m_grid.columns.at(index); }
 
@@ -574,6 +583,12 @@ public:
     void SetData(std::vector<Row>&& rows) {
         std::lock_guard<std::mutex> writer(m_writeMutex);
         Publish(std::move(rows));
+    }
+
+    // the answer to a query; dropped if the user has asked for something else since
+    void SetData(std::vector<Row>&& rows, std::uint64_t revision) {
+        std::lock_guard<std::mutex> writer(m_writeMutex);
+        m_grid.SetSource(std::make_shared<const RowsSource>(*this, std::move(rows)), revision);
     }
 
     /**

@@ -36,6 +36,7 @@
 
 #include "database/reactive_two_field_collection.h"
 #include "database/reactive_list_widget.h"
+#include "database/linked_tables_demo.h"
 
 namespace ed = ax::NodeEditor;
 
@@ -81,6 +82,7 @@ static std::condition_variable g_reactiveRefreshCV;
 // Multi-index LRU model + AsyncTableWidget demo
 static std::unique_ptr<db::FooMultiIndexTableModel> g_multiIndexModel;
 static std::unique_ptr<db::AsyncTableWidget> g_multiIndexTable;
+static std::unique_ptr<db::LinkedTablesDemo> g_linkedTables;
 static db::FooMultiIndexTableModel::Query g_multiIndexQuery;
 static char g_multiIndexPrefix[128] = "";
 static char g_multiIndexContains[128] = "";
@@ -586,6 +588,10 @@ void Gui() {
             }
         }
 
+        if (ImGui::CollapsingHeader("Linked Tables (links, server-side sort and filter)")) {
+            if (g_linkedTables) g_linkedTables->Render();
+        }
+
         // FreeType Demo
         if (ImGui::CollapsingHeader("Font Rendering (FreeType) Info")) {
             ImGui::Text("FreeType: ACTIVE");
@@ -967,6 +973,8 @@ int main(int, char**) {
         return {};
     });
 
+    g_linkedTables = std::make_unique<db::LinkedTablesDemo>();
+
     // Setup Reactive List Widget (phmap-backed collection)
     g_reactiveCollection = std::make_unique<DemoCollection>();
     for (int i = 0; i < 5; i++) {
@@ -1102,6 +1110,7 @@ int main(int, char**) {
     g_reactiveList.reset();
     g_reactiveCollection.reset();
     g_multiIndexTable.reset();
+    g_linkedTables.reset();
     g_multiIndexModel.reset();
 #ifdef KITCHEN_SINK_WITH_NATS_ASIO
     g_natsAsioFlexbuffer.reset();

@@ -1,6 +1,6 @@
 # Shared grid: design proposal
 
-Status: design accepted. Phases 1 to 5 are implemented (results below).
+Status: design accepted. All six phases are implemented (results below).
 
 Scope: the GUI only (speed and features of the table/grid). Database work
 (`libdearsql`: engines, schema, queries) is out.
@@ -228,6 +228,22 @@ The callbacks run on the UI thread, so a slow store has to queue the write.
 Paste, delete and set NULL do not check for changes made while a confirmation is open.
 
 Also fixed: a table without its own scroll area never took the keyboard.
+
+## Phase 6 results
+
+The hooks for database-aware extras, tried against in-memory data.
+
+- **Links:** `GridColumn::linkTo` names where a column leads. A hovered or current cell shows
+  an arrow, the menu has "Go to ...", and `hooks.follow` gets the row id and raw value.
+- **Server-side sort and filter:** with `hooks.query` set the grid reports sorts, filter text
+  and value filters and shows what `SetSource(source, revision)` brings. Answers to older
+  queries are dropped, "loading..." shows while waiting, and the filter box applies on Enter
+  or when left. `AsyncTableWidget`: `SetQueryCallback()` and `SetData(rows, revision)`.
+
+The "Linked Tables" section of the demo shows both.
+
+Not done: paging (a server has to send all the rows it wants shown), and no real database
+behind the hooks.
 
 ## To decide
 
