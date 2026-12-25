@@ -1062,7 +1062,7 @@ int savedViews() {
     // the text form keeps everything, odd characters included
     db::SavedView odd{"a\tb\\c\n"};
     odd.text = "x\r\ny";
-    odd.columns = {{"name", 120.5f, true, db::Total::Count}};
+    odd.columns = {{"name", 120.5f, true, db::Total::Count, true}};
     odd.filters = {{"name", F::OneOf(-1, {"b\tc", "", "a"}, true)}, {"id", F::Range(-1, "2", "")}};
     odd.sorts = {{"name", false}};
     CHECK(db::ReadViews(db::WriteViews({odd, {"empty"}})) == (std::vector<db::SavedView>{odd, {"empty"}}));
@@ -1207,6 +1207,108 @@ int savedViews() {
 
 } // namespace
 
+int pinning() {
+    Harness h(6);
+    h.grid.rowNumbers = true;
+    h.grid.savedViews = true;
+    h.grid.flags = ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | ImGuiTableFlags_Hideable |
+                   ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY;
+    h.frames(3);
+    const auto table = [] {
+        ImGuiTable* found = nullptr;
+        for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+            ImGuiTable* t = GImGui->Tables.TryGetMapData(i);
+            if (t && t->LastFrameActive == ImGui::GetFrameCount()) found = t;
+        }
+        return found;
+    };
+    const auto order = [&] { // the grid's columns, left to right
+        std::string out;
+        const ImGuiTable* t = table();
+        for (int i = 1; i < t->ColumnsCount; ++i) out += std::to_string(t->DisplayOrderToIndex[i] - 1) + " ";
+        return out;
+    };
+    // the last line of the header's menu
+    const auto headerMenu = [&](int column) {
+        const ImGuiTable* t = table();
+        h.clickAt({t->Columns[column + 1].MinX + 10, t->OuterRect.Min.y + ImGui::GetTextLineHeight() / 2}, 1);
+        const ImGuiWindow* menu = h.popup();
+        if (!menu) return false;
+        h.clickAt({menu->Pos.x + 20, menu->Pos.y + menu->Size.y - ImGui::GetStyle().WindowPadding.y -
+                                         ImGui::GetTextLineHeight() / 2});
+        return true;
+    };
+
+    // wider together than the window
+    for (int i = 1; i <= 4; ++i) table()->Columns[i].WidthRequest = 200.0f;
+    h.frames(3);
+
+    CHECK(headerMenu(2));
+    CHECK(h.grid.frozenColumns == 1 && order() == "2 0 1 3 " && h.grid.Pinned(2) && !h.grid.Pinned(0));
+    CHECK(!h.popup());
+    h.grid.PinColumn(1); // after the one already there
+    h.frames(3);
+    CHECK(h.grid.frozenColumns == 2 && order() == "2 1 0 3 ");
+    h.grid.PinColumn(1); // nothing to do
+    h.frames(3);
+    CHECK(h.grid.frozenColumns == 2 && order() == "2 1 0 3 ");
+
+    // they stay while the others scroll away
+    const auto left = [&](int column) { return table()->Columns[column + 1].MinX; };
+    const float pinnedAt = left(1), looseAt = left(0);
+    h.click(1, 2); // the keyboard goes right, and the table with it
+    for (int i = 0; i < 3; ++i) h.key(ImGuiKey_RightArrow);
+    CHECK(left(1) == pinnedAt && left(0) < looseAt);
+    const ImGuiTable* t = table();
+    CHECK(t->Columns[4].WorkMaxX <= t->InnerClipRect.Max.x + 1.0f); // and the cursor came into view
+    h.key(ImGuiKey_LeftArrow); // back beside the pinned ones, not under them
+    CHECK(table()->Columns[1].MinX >= table()->Columns[2].MaxX - 1.0f);
+
+    // a view keeps them
+    h.grid.SaveView("pinned");
+    h.frames(2);
+    CHECK(h.grid.Views()[0].columns[0].pinned && h.grid.Views()[0].columns[1].pinned);
+    CHECK(!h.grid.Views()[0].columns[2].pinned);
+    CHECK(db::ReadViews(db::WriteViews(h.grid.Views())) == h.grid.Views());
+
+    CHECK(headerMenu(2)); // unpin the first: it goes past the other
+    CHECK(h.grid.frozenColumns == 1 && order() == "1 2 0 3 " && !h.grid.Pinned(2));
+    h.grid.PinColumn(1, false);
+    h.frames(3);
+    CHECK(h.grid.frozenColumns == 0);
+    h.grid.ApplyView("pinned");
+    h.frames(4);
+    CHECK(h.grid.frozenColumns == 2 && order() == "2 1 0 3 " && h.grid.Pinned(2) && h.grid.Pinned(1));
+
+    // a hidden pinned column still holds its place
+    table()->Columns[3].IsUserEnabledNextFrame = false;
+    h.frames(3);
+    CHECK(h.grid.Pinned(1) && !h.grid.Pinned(0));
+
+    // the last one loose stays so
+    table()->Columns[3].IsUserEnabledNextFrame = true;
+    h.grid.PinColumn(0);
+    h.frames(3);
+    CHECK(h.grid.frozenColumns == 3 && !h.grid.Pinned(3));
+
+    // views from before pinning have no field for it
+    const auto old = db::ReadViews("gridviews\t1\nview\ta\ncolumn\tid\t60\t0\t0\n");
+    CHECK(old.size() == 1 && old[0].columns.size() == 1 && !old[0].columns[0].pinned);
+
+    // a table that does not scroll sideways offers nothing
+    Harness still(3);
+    still.grid.flags = ImGuiTableFlags_Resizable;
+    still.frames(3);
+    const ImGuiTable* plain = table();
+    still.clickAt({plain->Columns[1].MinX + 10, plain->OuterRect.Min.y + ImGui::GetTextLineHeight() / 2}, 1);
+    const ImGuiWindow* menu = still.popup();
+    CHECK(menu);
+    still.clickAt({menu->Pos.x + 20, menu->Pos.y + menu->Size.y - ImGui::GetStyle().WindowPadding.y -
+                                         ImGui::GetTextLineHeight() / 2});
+    CHECK(still.grid.frozenColumns == 0);
+    return 0;
+}
+
 int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -1229,6 +1331,7 @@ int main() {
     if (result == 0) result = flashing();
     if (result == 0) result = fill();
     if (result == 0) result = savedViews();
+    if (result == 0) result = pinning();
     ImGui::DestroyContext();
     return result;
 }

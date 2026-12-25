@@ -19,6 +19,7 @@ struct SavedView {
         float width = 0.0f; // 0: left as it is
         bool hidden = false;
         Total total = Total::None;
+        bool pinned = false; // stays put when the rest scroll sideways
         bool operator==(const Column&) const = default;
     };
     struct Filter {
@@ -95,6 +96,7 @@ inline std::string WriteViews(const std::vector<SavedView>& views) {
             Field(out, std::string_view(width, error == std::errc() ? end - width : 0));
             Field(out, column.hidden ? "1" : "0");
             Field(out, std::to_string(static_cast<int>(column.total)));
+            Field(out, column.pinned ? "1" : "0");
             out += '\n';
         }
         for (const auto& [name, filter] : view.filters) {
@@ -139,13 +141,14 @@ inline std::vector<SavedView> ReadViews(std::string_view text) {
             continue;
         } else if (f[0] == "text" && f.size() == 2) {
             views.back().text = f[1];
-        } else if (f[0] == "column" && f.size() == 5) {
+        } else if (f[0] == "column" && (f.size() == 5 || f.size() == 6)) { // views from before pinning have 5
             SavedView::Column column{f[1]};
             int total = 0;
             if (!Parse(f[2], column.width) || !Parse(f[4], total)) continue;
             // the negation also turns away a NaN
             if (!(column.width >= 0.0f && column.width <= 100000.0f)) column.width = 0.0f;
             column.hidden = f[3] == "1";
+            column.pinned = f.size() == 6 && f[5] == "1";
             if (total >= 0 && total <= static_cast<int>(Total::Max)) column.total = static_cast<Total>(total);
             views.back().columns.push_back(std::move(column));
         } else if (f[0] == "where" && f.size() >= 7) {
