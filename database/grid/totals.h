@@ -1,8 +1,8 @@
 #pragma once
 
+#include "filter.h"
+
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <string>
@@ -23,8 +23,7 @@ struct Tally {
     void Add(std::string_view value) {
         ++values;
         double number = 0;
-        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
-        if (error != std::errc() || end != value.data() + value.size() || !std::isfinite(number)) return;
+        if (!ReadNumber(value, number)) return;
         low = numbers ? std::min(low, number) : number;
         high = numbers ? std::max(high, number) : number;
         sum += number;

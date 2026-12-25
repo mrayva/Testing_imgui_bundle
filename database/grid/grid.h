@@ -22,6 +22,7 @@
 #include "../sorted_rows.h"
 #include "changes.h"
 #include "editing.h"
+#include "filter.h"
 #include "grid_source.h"
 #include "selection.h"
 #include "totals.h"
@@ -45,15 +46,6 @@ struct GridColumn {
     Total total = Total::None;
 };
 
-
-// keeps the rows whose value in one column is this one
-struct ValueFilter {
-    int column = -1;
-    std::string value;
-    bool null = false;
-    std::string label; // as it was shown
-    bool operator==(const ValueFilter&) const = default;
-};
 
 // what the user wants to see, for an owner that sorts and filters itself
 struct GridQuery {
@@ -405,6 +397,8 @@ public:
     }
 
     bool Editing() const { return m_editor.Active(); }
+    // opens the filter editor of a column, as its menu entry does
+    void EditColumnFilter(int column) { m_openFilter = column; }
     // the figure under a column, and those of the selected block, as shown
     std::string FooterText(int column) const { return TotalText(column); }
     const std::string& Summary() const { return HasRange() ? m_summary : m_noSummary; }
@@ -690,6 +684,7 @@ public:
         // only now is its size known, for a table without a scroll area of its own
         m_tableRect = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         DrawDialogs(tableId, *view);
+        DrawColumnFilter(tableId);
         if (footer) {
             DrawFooter(*base->source, cells, bounds, footerHeight);
         }
@@ -805,6 +800,248 @@ private:
             ImGui::SameLine();
             ImGui::TextUnformatted(m_summary.c_str());
         }
+    }
+
+    // ---- column filters ----
+
+    struct ValuesWanted {
+        std::shared_ptr<const GridView> view;
+        int column = -1;
+        std::uint64_t asked = 0;
+    };
+
+    struct ValuesFound {
+        std::uint64_t asked = 0;
+        std::vector<std::string> values; // each once, numbers in number order first
+        bool null = false, tooMany = false;
+    };
+
+    // a source that answers queries has only a page here: its values would mislead
+    bool CanPickValues(int column) const { return !hooks.query || !columns[column].options.empty(); }
+
+    void OpenColumnFilter(int column) {
+        m_filtering = {};
+        m_filtering.column = column;
+        for (const ValueFilter& f : ValueFilters()) {
+            if (f.column != column) continue;
+            m_filtering.existing = f;
+            m_filtering.had = true;
+        }
+        const ValueFilter& f = m_filtering.existing;
+        if (m_filtering.had) {
+            if (f.kind == ValueFilter::Kind::Range) {
+                m_filtering.from = f.value;
+                m_filtering.to = f.upTo;
+                m_filtering.mode = 1;
+            } else if (f.kind == ValueFilter::Kind::OneOf) {
+                m_filtering.mode = 2;
+            } else if (!f.null) {
+                m_filtering.text = f.value;
+            }
+        }
+        if (!CanPickValues(column)) return;
+        const std::uint64_t asked = ++m_valuesAsked;
+        const std::shared_ptr<const GridView> view = View();
+        {
+            std::lock_guard<std::mutex> lock(m_valuesMutex);
+            m_valuesWanted = {view, column, asked};
+        }
+        const auto job = [this] { FindValues(); };
+        if (view->rows() <= static_cast<int>(Resorter::kInlineRows) && !m_valuesWorker.Busy()) {
+            job();
+        } else {
+            m_valuesWorker.Request(job);
+        }
+    }
+
+    // the column's values among the rows the other filters let through
+    void FindValues() {
+        ValuesWanted wanted;
+        {
+            std::lock_guard<std::mutex> lock(m_valuesMutex);
+            wanted = m_valuesWanted;
+        }
+        ValuesFound found;
+        found.asked = wanted.asked;
+        GridView others = *wanted.view;
+        std::erase_if(others.values, [&](const ValueFilter& f) { return f.column == wanted.column; });
+        std::set<std::string, std::less<>> values;
+        Guarded([&] {
+            std::string scratch;
+            // options are offered even before any row has them
+            if (wanted.column < static_cast<int>(columns.size())) {
+                values.insert(columns[wanted.column].options.begin(), columns[wanted.column].options.end());
+            }
+            for (int row = 0; !hooks.query && others.source && row < others.rows() && !found.tooMany; ++row) {
+                if (!Passes(others, row, scratch)) continue;
+                if (others.source->IsNull(row, wanted.column)) {
+                    found.null = true;
+                    continue;
+                }
+                const std::string_view value = others.source->Value(row, wanted.column, scratch);
+                if (values.find(value) == values.end()) values.emplace(value);
+                found.tooMany = values.size() > kPickValues;
+            }
+        });
+        if (!found.tooMany) {
+            found.values.assign(values.begin(), values.end());
+            std::stable_sort(found.values.begin(), found.values.end(), [](const std::string& a, const std::string& b) {
+                double x = 0, y = 0;
+                const bool left = ReadNumber(a, x), right = ReadNumber(b, y);
+                return left && right ? x < y : left && !right;
+            });
+        }
+        std::lock_guard<std::mutex> lock(m_valuesMutex);
+        m_valuesFound = std::move(found);
+    }
+
+    void DrawColumnFilter(const char* tableId) {
+        ImGui::PushID(tableId);
+        if (m_openFilter >= 0 && m_openFilter < static_cast<int>(columns.size())) {
+            OpenColumnFilter(m_openFilter);
+            ImGui::OpenPopup("column filter");
+        }
+        m_openFilter = -1;
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kMenuPadding, kMenuPadding));
+        const bool open = ImGui::BeginPopup("column filter");
+        ImGui::PopStyleVar();
+        if (open) {
+            ColumnFilterEditor();
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    }
+
+    void ColumnFilterEditor() {
+        FilterDraft& draft = m_filtering;
+        const std::string& header = columns[draft.column].header;
+        ImGui::TextDisabled("Filter %.*s", static_cast<int>(std::min(header.find("##"), header.size())), header.c_str());
+        const bool pick = CanPickValues(draft.column);
+        ImGui::RadioButton("Contains", &draft.mode, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("Range", &draft.mode, 1);
+        if (pick) {
+            ImGui::SameLine();
+            ImGui::RadioButton("Values", &draft.mode, 2);
+        }
+        const float width = ImGui::GetFontSize() * 18;
+        bool entered = false;
+        const auto field = [&](const char* label, std::string& text) {
+            ImGui::SetNextItemWidth(width);
+            entered |= ImGui::InputTextWithHint(label, label + 2, &text, ImGuiInputTextFlags_EnterReturnsTrue);
+        };
+        ValuesFound found;
+        bool ready = false;
+        if (draft.mode == 2) {
+            {
+                std::lock_guard<std::mutex> lock(m_valuesMutex);
+                ready = m_valuesFound.asked == m_valuesAsked;
+                if (ready) found = m_valuesFound;
+            }
+            PickValues(draft, found, ready, width, entered);
+        } else if (draft.mode == 1) {
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            field("##From", draft.from);
+            field("##To", draft.to);
+        } else {
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            field("##Text", draft.text);
+        }
+
+        const bool usable = draft.mode != 2 || (ready && !found.tooMany);
+        ImGui::BeginDisabled(!usable);
+        const bool apply = ImGui::Button("Apply") || (entered && usable);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool remove = ImGui::Button("Remove filter");
+        if (apply) {
+            if (draft.mode == 0 && !draft.text.empty()) {
+                AddValueFilter(ValueFilter::Contains(draft.column, draft.text));
+            } else if (draft.mode == 1 && !(draft.from.empty() && draft.to.empty())) {
+                AddValueFilter(ValueFilter::Range(draft.column, draft.from, draft.to));
+            } else if (draft.mode == 2 && !(draft.excluded.empty() && !draft.excludeNull)) {
+                std::vector<std::string> kept;
+                for (const std::string& value : found.values) {
+                    if (!draft.excluded.count(value)) kept.push_back(value);
+                }
+                AddValueFilter(ValueFilter::OneOf(draft.column, std::move(kept), found.null && !draft.excludeNull));
+            } else {
+                RemoveValueFilter(draft.column); // nothing left out
+            }
+        }
+        if (remove) RemoveValueFilter(draft.column);
+        if (apply || remove) ImGui::CloseCurrentPopup();
+    }
+
+    struct FilterDraft {
+        int column = -1, mode = 0; // contains, range, values
+        std::string text, from, to, search;
+        std::set<std::string, std::less<>> excluded;
+        bool excludeNull = false, had = false, chosen = false;
+        ValueFilter existing;
+    };
+
+    // a checklist, everything ticked unless the filter in place says otherwise
+    void PickValues(FilterDraft& draft, const ValuesFound& found, bool ready, float width, bool& entered) {
+        if (!ready) {
+            ImGui::TextDisabled("Looking...");
+            return;
+        }
+        if (found.tooMany) {
+            ImGui::TextDisabled("More than %zu values: use Contains or Range.", kPickValues);
+            return;
+        }
+        if (!draft.chosen) {
+            draft.chosen = true;
+            if (draft.had && draft.existing.kind == ValueFilter::Kind::OneOf) {
+                for (const std::string& value : found.values) {
+                    if (!draft.existing.Passes(value, false)) draft.excluded.insert(value);
+                }
+                draft.excludeNull = found.null && !draft.existing.null;
+            }
+        }
+        ImGui::SetNextItemWidth(width);
+        entered |= ImGui::InputTextWithHint("##search", "Search", &draft.search, ImGuiInputTextFlags_EnterReturnsTrue);
+        const ValueFilter search = ValueFilter::Contains(draft.column, draft.search);
+        std::vector<const std::string*> shown;
+        for (const std::string& value : found.values) {
+            if (draft.search.empty() || search.Passes(value, false)) shown.push_back(&value);
+        }
+        // all and none act on what the search leaves
+        if (ImGui::SmallButton("All")) {
+            for (const std::string* value : shown) draft.excluded.erase(*value);
+            draft.excludeNull = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("None")) {
+            for (const std::string* value : shown) draft.excluded.insert(*value);
+            draft.excludeNull = found.null;
+        }
+        if (ImGui::BeginChild("values", ImVec2(width, ImGui::GetFrameHeightWithSpacing() * 8), ImGuiChildFlags_Borders)) {
+            if (found.null) {
+                bool ticked = !draft.excludeNull;
+                if (ImGui::Checkbox("(NULL)", &ticked)) draft.excludeNull = !ticked;
+            }
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(shown.size()));
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const std::string& value = *shown[i];
+                    ImGui::PushID(i);
+                    bool ticked = !draft.excluded.count(value);
+                    const std::string line(CellLine(value));
+                    if (ImGui::Checkbox("##pick", &ticked)) {
+                        if (ticked) draft.excluded.erase(value);
+                        else draft.excluded.insert(value);
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(line.empty() ? "(empty)" : line.c_str());
+                    ImGui::PopID();
+                }
+            }
+        }
+        ImGui::EndChild();
     }
 
     // the data's view with the waiting changes over it
@@ -1266,6 +1503,7 @@ private:
             }
             AddValueFilter(std::move(filter));
         }
+        if (ImGui::MenuItem("Filter column...", nullptr, false, cell)) m_openFilter = column;
         if (cell && CanFollow(source, row, column)) {
             const std::string label = "Go to " + columns[column].linkTo;
             if (ImGui::MenuItem(label.c_str())) Follow(source, row, column);
@@ -1305,15 +1543,15 @@ private:
         for (std::size_t i = 0; i < values.size(); ++i) {
             const ValueFilter& filter = values[i];
             std::string label = filter.column < static_cast<int>(columns.size()) ? columns[filter.column].header : "?";
-            label += filter.null ? " is " : " = ";
             // a long value must not push the other filters off screen
-            const std::string_view line = CellLine(filter.label);
-            label += line.size() > 40 || line.size() < filter.label.size()
-                         ? std::string(Cut(line, 37)) + "..."
-                         : std::string(line);
+            const std::string what = filter.Describe();
+            const std::string_view line = CellLine(what);
+            label += line.size() > 44 || line.size() < what.size() ? std::string(Cut(line, 41)) + "..." : what;
             label += "  x##value" + std::to_string(filter.column);
             if (i > 0) ImGui::SameLine();
             if (ImGui::SmallButton(label.c_str())) RemoveValueFilter(filter.column);
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) m_openFilter = filter.column;
+            ImGui::SetItemTooltip("Click to remove, right click to change");
         }
         ImGui::PopID();
     }
@@ -2359,8 +2597,8 @@ private:
     static bool Passes(const GridView& view, int row, std::string& scratch) {
         const GridSource& source = *view.source;
         for (const ValueFilter& filter : view.values) {
-            if (source.IsNull(row, filter.column) != filter.null) return false;
-            if (!filter.null && source.Value(row, filter.column, scratch) != filter.value) return false;
+            const bool null = source.IsNull(row, filter.column);
+            if (!filter.Passes(null ? std::string_view() : source.Value(row, filter.column, scratch), null)) return false;
         }
         return view.filter.empty() || source.Matches(row, view.filter);
     }
@@ -2461,9 +2699,18 @@ private:
     TotalsWanted m_totalsWanted;
     std::map<int, Tally> m_totals;
 
+    static constexpr std::size_t kPickValues = 1000; // a longer list is no way to choose
+    int m_openFilter = -1;                           // column whose filter was asked for
+    FilterDraft m_filtering;
+    std::uint64_t m_valuesAsked = 0;
+    std::mutex m_valuesMutex;
+    ValuesWanted m_valuesWanted;
+    ValuesFound m_valuesFound;
+
     // last members: their threads are joined before anything they read is destroyed
     Resorter m_worker;
     Resorter m_totalsWorker;
+    Resorter m_valuesWorker;
 };
 
 } // namespace db

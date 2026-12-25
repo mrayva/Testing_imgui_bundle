@@ -442,6 +442,7 @@ public:
     void GoToPage(int page) { m_grid.GoToPage(page); }
     void AddValueFilter(ValueFilter filter) { m_grid.AddValueFilter(std::move(filter)); }
     void ClearValueFilters() { m_grid.ClearValueFilters(); }
+    // AddValueFilter(ValueFilter::Contains(1, "ab")), Range(...) or OneOf(...)
 
     // in place of the colors taken from ImGui's style
     void SetColors(const GridColors& colors) { m_grid.colors = colors; }

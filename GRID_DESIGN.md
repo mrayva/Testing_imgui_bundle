@@ -333,6 +333,18 @@ under a column, over the rows that pass the filter, worked out from the data rat
 changes and on a worker above 20000 rows. A selected block shows its sum, average, minimum and
 maximum beside the row count, up to 200000 cells. A paged grid exports and totals its page.
 
+## Column filters
+
+One filter per column, on top of the filter box: contains (ignoring ASCII case), a range with
+either end open (numbers as numbers, otherwise as text, so ISO dates work and an end day takes in
+its times), or values ticked from a list. "Filter column..." in the cell menu opens the editor;
+each filter is a chip that a click removes and a right click reopens. `AddValueFilter()` takes
+`ValueFilter::Contains`, `Range` or `OneOf` from code. The list offers what the other filters let
+through, up to 1000 values, gathered on a worker for large tables. A source that answers queries
+receives the filters in `GridQuery::values` and applies them with `ValueFilter::Passes` or its own
+equivalent; it is offered Values only where the column has fixed options. Filters use the data,
+not pending changes.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

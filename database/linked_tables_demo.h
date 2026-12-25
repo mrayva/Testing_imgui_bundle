@@ -150,7 +150,7 @@ private:
                 customer.city.find(query.filter) != std::string::npos ||
                 std::to_string(customer.id).find(query.filter) != std::string::npos;
             const bool values = std::all_of(query.values.begin(), query.values.end(), [&](const ValueFilter& f) {
-                return !f.null && customer.Field(f.column) == f.value;
+                return f.Passes(customer.Field(f.column), false);
             });
             if (matches && values) found.push_back(&customer);
         }

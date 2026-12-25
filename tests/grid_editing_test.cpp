@@ -325,13 +325,13 @@ int bulk() {
     const ImGuiWindow* menu = h.popup();
     const float line = ImGui::GetTextLineHeight() + db::Grid::kMenuSpacing;
     const float separator = db::Grid::kMenuSpacing + 1.0f;
-    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 4 * line + separator + line / 2 - 2});
+    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 5 * line + separator + line / 2 - 2});
     CHECK(!h.value(2, 1));
 
     h.clickAt({h.at.at({1, 1}).x, h.at.at({2, 0}).y}, 1); // a NULL cell is not the caller's to draw
     menu = h.popup();
     CHECK(menu);
-    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 5 * line + separator + line / 2 - 2});
+    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 6 * line + separator + line / 2 - 2});
     CHECK(h.data.size() == 5); // asks first
     CHECK(h.answer("Delete rows?##grid", 1, {"Delete", "Cancel"}, 0));
     CHECK(h.data.size() == 4 && h.value(2, 0) == "<gone>");
@@ -607,17 +607,17 @@ int pending() {
                                            2 * (db::Grid::kMenuSpacing + 1) + height / 2 - 2});
         return true;
     };
-    CHECK(menu(7)); // duplicate
+    CHECK(menu(8)); // duplicate
     CHECK(h.grid.Changes().Set().added.size() == 2);
     CHECK(h.grid.Changes().Set().added[1][1] == "n4" && !h.grid.Changes().Set().added[1][0]);
-    CHECK(menu(8)); // delete
+    CHECK(menu(9)); // delete
     CHECK(h.grid.Changes().IsRemoved(4) && h.value(4, 1) == "n4");
     h.clickAt(name4);
     h.key(ImGuiKey_Enter);
     CHECK(!h.grid.Editing()); // not a row on its way out
-    CHECK(menu(8)); // restore
+    CHECK(menu(9)); // restore
     CHECK(!h.grid.Changes().IsRemoved(4));
-    CHECK(menu(8));
+    CHECK(menu(9));
 
     h.refuse = "no connection";
     const std::size_t waiting = h.grid.Changes().Count();
@@ -808,6 +808,107 @@ int exportAndTotals() {
     return 0;
 }
 
+// filters of one column: contains, a range, picked values, by code and by the popup
+int columnFilters() {
+    using F = db::ValueFilter;
+    CHECK(F::Contains(0, "lo").Passes("HeLLo", false) && !F::Contains(0, "lo").Passes("", true));
+    const F numbers = F::Range(0, "2", "10");
+    CHECK(numbers.Passes("2", false) && numbers.Passes("10", false) && numbers.Passes("9.5", false));
+    CHECK(!numbers.Passes("1", false) && !numbers.Passes("11", false) && !numbers.Passes("abc", false));
+    const F days = F::Range(0, "2026-03-01", "2026-03-10"); // the last day with its times
+    CHECK(days.Passes("2026-03-10 23:59", false) && !days.Passes("2026-03-11", false));
+    CHECK(!days.Passes("2026-02-28", false));
+    CHECK(F::Range(0, "", "5").Passes("-3", false) && F::Range(0, "5", "").Describe() == " >= 5");
+    const F some = F::OneOf(0, {"b", "a"});
+    CHECK(some.Passes("a", false) && !some.Passes("c", false) && !some.Passes("", true));
+    CHECK(F::OneOf(0, {}, true).Passes("", true) && some.Describe() == " in a, b");
+
+    Harness h(12);
+    h.data[4].cells[1].reset();
+    h.publish();
+    h.frames(2);
+    const auto ids = [&] {
+        std::string out;
+        const auto view = h.grid.View();
+        for (int i = 0; i < view->size(); ++i) {
+            out += std::to_string(view->source->RowId(view->Row(view->Position(i)))) + " ";
+        }
+        return out;
+    };
+    h.grid.AddValueFilter(F::Range(0, "3", "6"));
+    h.frames(2);
+    CHECK(ids() == "3 4 5 6 ");
+    h.grid.AddValueFilter(F::Contains(1, "N")); // filters combine
+    h.frames(2);
+    CHECK(ids() == "3 4 6 ");
+    h.grid.AddValueFilter(F::OneOf(0, {"1", "12"}, false)); // and a column has one
+    h.frames(2);
+    CHECK(ids() == "1 12 " && h.grid.ValueFilters().size() == 2);
+    h.grid.ClearValueFilters();
+    h.frames(2);
+
+    // the popup, as the menu asks for it
+    h.grid.EditColumnFilter(0);
+    h.frames(3);
+    CHECK(h.popup());
+    h.key(ImGuiKey_Escape);
+    CHECK(!h.popup() && h.grid.ValueFilters().empty());
+
+    h.grid.EditColumnFilter(1); // contains: the field has the keyboard, Enter applies
+    h.frames(3);
+    h.type("n1");
+    h.key(ImGuiKey_Enter);
+    CHECK(!h.popup() && ids() == "1 10 11 12 ");
+    CHECK(h.grid.ValueFilters()[0].kind == F::Kind::Contains);
+
+    h.grid.EditColumnFilter(1); // opens on what is there
+    h.frames(3);
+    h.key(ImGuiKey_Enter);
+    CHECK(ids() == "1 10 11 12 ");
+    h.grid.ClearValueFilters();
+    h.frames(2);
+    // the value list, opened on the values a filter already keeps
+    const auto list = []() -> const ImGuiWindow* {
+        for (const ImGuiWindow* window : GImGui->Windows) {
+            if (window->WasActive && std::string(window->Name).find("/values_") != std::string::npos) return window;
+        }
+        return nullptr;
+    };
+    const auto tick = [&](int line) { // the n-th box of the list
+        const ImGuiWindow* child = list();
+        if (!child) return false;
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float side = ImGui::GetFrameHeight();
+        h.clickAt({child->Pos.x + style.WindowPadding.x + side / 2,
+                   child->Pos.y + style.WindowPadding.y + line * (side + style.ItemSpacing.y) + side / 2});
+        return true;
+    };
+    const auto apply = [&] {
+        const ImGuiWindow* child = list();
+        const ImGuiWindow* window = h.popup();
+        if (!child || !window) return false;
+        h.clickAt({window->Pos.x + db::Grid::kMenuPadding + 10,
+                   child->Pos.y + child->Size.y + ImGui::GetStyle().ItemSpacing.y + ImGui::GetFrameHeight() / 2});
+        return true;
+    };
+    h.data[4].cells[2] = "green";
+    h.publish();
+    h.grid.AddValueFilter(F::OneOf(2, {"red", "green"}));
+    h.frames(2);
+    h.grid.EditColumnFilter(2);
+    h.frames(4);
+    CHECK(tick(0)); // green, first in order: left out
+    CHECK(apply());
+    CHECK(!h.popup() && h.grid.ValueFilters()[0].values == std::vector<std::string>{"red"});
+    CHECK(h.grid.View()->size() == 11);
+    h.grid.EditColumnFilter(2); // green is still offered, unticked
+    h.frames(4);
+    CHECK(tick(0));
+    CHECK(apply());
+    CHECK(h.grid.ValueFilters().empty() && h.grid.View()->size() == 12); // nothing left out: no filter
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -828,6 +929,7 @@ int main() {
     if (result == 0) result = pending();
     if (result == 0) result = backgroundSave();
     if (result == 0) result = exportAndTotals();
+    if (result == 0) result = columnFilters();
     ImGui::DestroyContext();
     return result;
 }
