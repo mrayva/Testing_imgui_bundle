@@ -221,7 +221,7 @@ int links() {
         CHECK(!g.OpenPopupStack.empty());
         const ImGuiWindow* menu = g.OpenPopupStack.back().Window;
         const float line = ImGui::GetTextLineHeight() + db::Grid::kMenuSpacing;
-        h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 3 * line + line / 3});
+        h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 4 * line + line / 3});
         CHECK(h.followed.size() == 2 && h.followed[1].rowId == 3 && h.followed[1].value == "c0");
 
         h.clickAt({right, h.at.at({4, 0}).y + 17}); // row 5 has no value to follow
