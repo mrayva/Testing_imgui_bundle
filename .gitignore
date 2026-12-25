@@ -43,3 +43,7 @@ brain/
 task.md
 implementation_plan.md
 walkthrough.md
+
+# saved views the demo writes
+*.views
+*.views.part

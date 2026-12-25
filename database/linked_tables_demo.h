@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <sstream>
+#include <system_error>
 #include <thread>
 #include <algorithm>
 #include <cstdio>
@@ -36,6 +38,8 @@ public:
         m_orders.Column(0).readOnly = true;
         m_orders.Column(0).total = Total::Count;
         m_orders.SetExportCallback([](const std::string& csv) { return Export("orders", csv); });
+        KeepViews(m_orders, "orders");
+        KeepViews(m_serverCustomers, "customers");
         for (int i = 0; i < 8; ++i) m_orders.Column(1).options.push_back(std::to_string(101 + i));
         m_orders.SetSaveCallback([this](const GridChangeSet& changes, const SaveDone& done) {
 #ifdef __EMSCRIPTEN__
@@ -54,6 +58,9 @@ public:
                 return std::stoi(row.columns[column]);
             });
         }
+        m_orders.SetColumnTypedExtractor(2, [](const AsyncTableWidget::Row& row) -> std::any {
+            return row.columns[2];
+        });
         for (int i = 0; i < 20; ++i) {
             char placed[40];
             std::snprintf(placed, sizeof(placed), "2026-%02d-%02d %02d:%02d", 1 + i % 12, 1 + (i * 7) % 28,
@@ -104,6 +111,33 @@ private:
         file << csv;
         file.close();
         return file ? "saved " + path : "could not write " + path;
+#endif
+    }
+
+    // saved views last between runs, in a small file of their own. the web build
+    // has nowhere to keep them past the page
+    static void KeepViews(AsyncTableWidget& table, const std::string& name) {
+#ifdef __EMSCRIPTEN__
+        static_cast<void>(name);
+        table.EnableSavedViews();
+#else
+        const std::string path = name + ".views";
+        std::ifstream in(path, std::ios::binary);
+        if (in) {
+            std::ostringstream text;
+            text << in.rdbuf();
+            table.LoadViews(text.str());
+        }
+        table.EnableSavedViews([path](const std::string& text) {
+            // written aside first, so a failure leaves the old file
+            const std::string part = path + ".part";
+            std::ofstream out(part, std::ios::binary | std::ios::trunc);
+            out << text;
+            out.close();
+            std::error_code error;
+            if (out) std::filesystem::rename(part, path, error);
+            if (!out || error) std::fprintf(stderr, "could not write %s\n", path.c_str());
+        });
 #endif
     }
 

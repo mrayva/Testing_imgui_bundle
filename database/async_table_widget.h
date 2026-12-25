@@ -462,6 +462,19 @@ public:
     void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
     // light up cells that new data changes. rows need an id that stays with them
     void FlashChanges(bool on = true) { m_grid.flashChanges = on; }
+    // a Views button that keeps filters, sorts and column layout under a name.
+    // changed is given them as text to keep, for LoadViews() next time
+    void EnableSavedViews(std::function<void(const std::string&)> changed = {}) {
+        m_grid.savedViews = true;
+        if (changed) {
+            m_grid.hooks.viewsChanged = [changed = std::move(changed)](const std::vector<SavedView>& views) {
+                changed(WriteViews(views));
+            };
+        }
+    }
+    void LoadViews(std::string_view text) { m_grid.SetViews(ReadViews(text)); }
+    void SaveView(std::string name) { m_grid.SaveView(std::move(name)); }
+    void ApplyView(std::string name) { m_grid.ApplyView(std::move(name)); }
 
     /**
      * @brief Set frozen columns/rows for scroll freeze

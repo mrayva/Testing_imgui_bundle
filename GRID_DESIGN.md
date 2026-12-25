@@ -361,6 +361,16 @@ sideways, repeating the block's values (no counting series). Read only columns a
 goes only where it is allowed, up to 100000 cells at once. It is one undo step with pending changes,
 and asks above 100 cells without.
 
+## Saved views
+
+With `savedViews` set, a Views button keeps the grid's arrangement under a name: the filter text,
+column filters, sorts, column order, widths, hidden columns and totals. Columns are told by their
+header, so a view survives columns being added or removed. Saving and applying are done at the next
+render, between the column setup and the layout, the only place ImGui lets them be read and set.
+The owner keeps the views as text (`WriteViews`, `ReadViews`, `hooks.viewsChanged`). The demo's
+linked tables write `orders.views` and `customers.views`; the web build keeps them until the page
+goes. ImGui's own ini file already remembers the last layout; filters come back only with a view.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
