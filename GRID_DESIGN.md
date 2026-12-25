@@ -345,6 +345,14 @@ receives the filters in `GridQuery::values` and applies them with `ValueFilter::
 equivalent; it is offered Values only where the column has fixed options. Filters use the data,
 not pending changes.
 
+## Flashing changes
+
+With `flashChanges` (`FlashChanges()`) a cell lights up and fades over `flashSeconds` when new data
+brings it another value. Only cells on screen are remembered, by row id and column, so the cost does
+not grow with the table; rows that just move do not flash, and neither does a row scrolled back to
+or one seen for the first time. A saved edit flashes too, being new data. Rows need an id that stays
+with them.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

@@ -909,6 +909,65 @@ int columnFilters() {
     return 0;
 }
 
+// cells that new data changes light up for a moment
+int flashing() {
+    Harness h(40);
+    h.grid.flashChanges = true;
+    h.grid.flashSeconds = 1.0f;
+    h.frames(3);
+    const ImU32 flash = db::GridColors::FromStyle().flash & ~IM_COL32_A_MASK;
+    // how many cells are lit: each is one filled rectangle
+    const auto lit = [&] {
+        h.frame();
+        int vertices = 0;
+        for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+            for (const ImDrawVert& v : list->VtxBuffer) {
+                vertices += (v.col & ~IM_COL32_A_MASK) == flash && (v.col >> IM_COL32_A_SHIFT) > 0 &&
+                            (v.col >> IM_COL32_A_SHIFT) < 255;
+            }
+        }
+        return vertices;
+    };
+    CHECK(lit() == 0); // the first sight of a value is not a change
+    h.publish();
+    CHECK(lit() == 0); // nor is the same value again
+    h.data[1].cells[1] = "changed";
+    h.publish();
+    const int one = lit();
+    CHECK(one > 0);
+    h.data[2].cells[1].reset(); // to NULL counts
+    h.publish();
+    CHECK(lit() == one * 2);
+    h.io().DeltaTime = 2.0f; // and it passes
+    h.frame();
+    h.io().DeltaTime = 1.0f / 60;
+    CHECK(lit() == 0);
+
+    const db::GridSort down{0, false}; // rows that move have not changed
+    h.grid.SetSort(&down, 1);
+    h.frames(2);
+    h.publish();
+    CHECK(lit() == 0);
+    h.grid.SetSort(nullptr, 0);
+    h.frames(2);
+
+    // a row out of sight is not followed: no flash on coming back to it
+    h.grid.scrollToRow = 39;
+    h.frames(3);
+    h.data[0].cells[1] = "while away";
+    h.publish();
+    h.frames(2);
+    h.grid.scrollToRow = 0;
+    h.frames(1);
+    CHECK(lit() == 0);
+
+    h.grid.flashChanges = false;
+    h.data[1].cells[1] = "again";
+    h.publish();
+    CHECK(lit() == 0);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -930,6 +989,7 @@ int main() {
     if (result == 0) result = backgroundSave();
     if (result == 0) result = exportAndTotals();
     if (result == 0) result = columnFilters();
+    if (result == 0) result = flashing();
     ImGui::DestroyContext();
     return result;
 }

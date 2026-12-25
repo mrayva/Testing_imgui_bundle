@@ -460,6 +460,8 @@ public:
     void ShowRowNumbers(bool show = true) { m_grid.rowNumbers = show; }
     // cells and ranges with spreadsheet keys and copy, instead of whole rows
     void EnableCellSelection(bool enable = true) { m_grid.selectionEnabled = m_grid.cellSelection = enable; }
+    // light up cells that new data changes. rows need an id that stays with them
+    void FlashChanges(bool on = true) { m_grid.flashChanges = on; }
 
     /**
      * @brief Set frozen columns/rows for scroll freeze
