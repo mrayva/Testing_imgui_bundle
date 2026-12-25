@@ -87,6 +87,23 @@ struct GridColors {
     }
 };
 
+// how hooks.save says it is done: empty, or why nothing was written. any thread, once
+using SaveDone = std::function<void(std::string error)>;
+
+// what the grid and a running save share. the save may outlive the grid
+struct SaveState {
+    std::mutex mutex;
+    bool finished = false;
+    std::string error;
+
+    void Finish(std::string why) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (finished) return;
+        finished = true;
+        error = std::move(why);
+    }
+};
+
 // a cell of a linking column that the user followed
 struct CellLink {
     std::uint64_t rowId = 0;
@@ -152,9 +169,11 @@ public:
         std::function<std::string(const std::vector<std::uint64_t>&)> removeRows;
         // set it (instead of edit and removeRows) and changes wait, marked, until the
         // user saves them all, with undo and redo meanwhile. rows are told apart by
-        // RowId, which must stay with a row across data sets. returns why nothing was
-        // saved, or nothing; then publish the new data. on the UI thread
-        std::function<std::string(const GridChangeSet&)> save;
+        // RowId, which must stay with a row across data sets. called on the UI thread,
+        // so write elsewhere: publish the new data, then call done(""), or done(why) if
+        // nothing was written. until then the changes stay and nothing can be edited.
+        // letting every copy of done go without calling it counts as a failure
+        std::function<void(const GridChangeSet&, SaveDone done)> save;
         std::function<void(const CellLink&)> follow;
         // set it and the grid stops sorting and filtering: it says what is wanted and
         // shows whatever SetSource() then brings, in that order. called on the thread
@@ -350,20 +369,36 @@ public:
 
     // what hooks.save would be given. UI thread
     const ChangeLog& Changes() const { return m_changes; }
-    void DiscardChanges() { m_changes.Discard(); }
-    void Undo() { m_changes.Undo(); }
-    void Redo() { m_changes.Redo(); }
+    bool Saving() const { return m_saving != nullptr; } // until a Render() after done
+    void DiscardChanges() {
+        if (!Saving()) m_changes.Discard();
+    }
+    void Undo() {
+        if (!Saving()) m_changes.Undo();
+    }
+    void Redo() {
+        if (!Saving()) m_changes.Redo();
+    }
     // an empty row at the end, and the cursor on it
     void AddRow() {
-        if (!hooks.save || !addRows) return;
+        if (!hooks.save || !addRows || Saving()) return;
         m_changes.Begin();
         m_goTo = m_changes.Add(ChangeLog::Values(columns.size()));
         m_changes.End();
     }
+    // does nothing with a cell still being edited: it is not among the changes yet
     void Save() {
-        if (!hooks.save || m_changes.Empty()) return;
-        m_notice = hooks.save(m_changes.Set());
-        if (m_notice.empty()) m_changes.Clear();
+        if (!hooks.save || m_changes.Empty() || Saving() || Editing()) return;
+        m_notice.clear();
+        auto state = std::make_shared<SaveState>();
+        // the last copy of done to go reports a save that never finished
+        const std::shared_ptr<void> abandoned(nullptr, [state](void*) { state->Finish("The save did not finish."); });
+        m_saving = state;
+        try {
+            hooks.save(m_changes.Set(), [state, abandoned](std::string error) { state->Finish(std::move(error)); });
+        } catch (const std::exception& e) {
+            state->Finish(e.what());
+        }
     }
 
     // true while the worker is building a view
@@ -371,6 +406,7 @@ public:
 
     void Render(const char* tableId) {
         m_colors = colors ? *colors : GridColors::FromStyle();
+        FinishSave();
         bool apply = true;
         if (filterEnabled) {
             ImGui::PushID(tableId); // several grids can share a window
@@ -595,6 +631,22 @@ public:
     }
 
 private:
+    void FinishSave() {
+        if (!m_saving) return;
+        std::string error;
+        {
+            std::lock_guard<std::mutex> lock(m_saving->mutex);
+            if (!m_saving->finished) return;
+            error = std::move(m_saving->error);
+        }
+        m_saving.reset();
+        if (error.empty()) {
+            m_changes.Clear();
+        } else {
+            m_notice = std::move(error); // the changes are still there to try again
+        }
+    }
+
     // the data's view with the waiting changes over it
     std::shared_ptr<const GridView> Shown(const std::shared_ptr<const GridView>& base) {
         if (m_changes.Empty() || !base->source) return base;
@@ -618,15 +670,16 @@ private:
             ImGui::EndDisabled();
             return clicked;
         };
-        if (addRows && button("Add row", true)) AddRow();
+        if (addRows && button("Add row", !Saving())) AddRow();
         const bool waiting = !m_changes.Empty();
         if (waiting || m_changes.CanUndo() || m_changes.CanRedo()) {
             ImGui::SameLine();
-            ImGui::Text("| %zu unsaved", m_changes.Count());
-            if (button("Save", waiting)) Save();
-            if (button("Discard", waiting)) DiscardChanges();
-            if (button("Undo", m_changes.CanUndo())) Undo();
-            if (button("Redo", m_changes.CanRedo())) Redo();
+            ImGui::Text(Saving() ? "| saving %zu..." : "| %zu unsaved", m_changes.Count());
+            const bool idle = !Saving();
+            if (button("Save", idle && waiting)) Save();
+            if (button("Discard", idle && waiting)) DiscardChanges();
+            if (button("Undo", idle && m_changes.CanUndo())) Undo();
+            if (button("Redo", idle && m_changes.CanRedo())) Redo();
         }
         ImGui::PopID();
     }
@@ -664,7 +717,7 @@ private:
 
     void RunAction(const GridView& view) {
         const RowAction action = std::exchange(m_action, RowAction::None);
-        if (action == RowAction::None) return;
+        if (action == RowAction::None || Saving()) return;
         if (action == RowAction::Add) {
             AddRow();
             return;
@@ -713,6 +766,7 @@ private:
 
     void ChangeMenuItems(const GridSource& source, int row) {
         ImGui::Separator();
+        ImGui::BeginDisabled(Saving());
         if (cellSelection && HasRange()) {
             bool changed = false;
             const int top = std::min(m_anchor.row, m_cursor.row), bottom = std::max(m_anchor.row, m_cursor.row);
@@ -737,6 +791,7 @@ private:
                 m_action = RowAction::Delete;
             }
         }
+        ImGui::EndDisabled();
     }
 
     struct FooterCell {
@@ -1676,7 +1731,7 @@ private:
     // ---- editing ----
 
     bool CanEdit(int column) const {
-        return selectionEnabled && cellSelection && (hooks.edit || hooks.save) && column >= 0 &&
+        return selectionEnabled && cellSelection && (hooks.edit || hooks.save) && !Saving() && column >= 0 &&
                column < static_cast<int>(columns.size()) && !columns[column].readOnly;
     }
 
@@ -1806,6 +1861,10 @@ private:
 
     void Apply(const std::vector<CellEdit>& edits) {
         if (hooks.save) {
+            if (Saving()) {
+                m_notice = "Not changed: a save is running.";
+                return;
+            }
             Record(edits);
         } else if (hooks.edit) {
             m_notice = hooks.edit(edits);
@@ -2209,6 +2268,7 @@ private:
     std::string m_notice; // why the last change did not happen
     std::string m_lastBlockCopy;
     ChangeLog m_changes;
+    std::shared_ptr<SaveState> m_saving; // while one runs
     std::shared_ptr<const GridView> m_shownBase, m_shown; // the data's view, and with changes over it
     std::uint64_t m_shownRevision = 0;
     const GridSource* m_base = nullptr; // this frame's data, for the owner's hooks
