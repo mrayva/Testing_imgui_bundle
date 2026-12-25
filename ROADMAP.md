@@ -19,8 +19,8 @@ server-side sort, filter and paging, links, footer hook, themes.
 | 1. Change log (done) | Pending changes with Save and Reject | DearSQL | Large |
 | | Undo and redo | egui-data-table, Tabulator, RevoGrid (paid) | Medium |
 | | Add, duplicate and delete rows as pending changes | egui-data-table, Tabulator | Medium |
-| 2. Everyday tools | Export the view to CSV | RevoGrid, ui-grid-egui | Small |
-| | Built-in totals (sum, average, min, max, count), also of a selection | Tabulator, TanStack, react-data-grid | Small |
+| 2. Everyday tools | Export the view to CSV (done) | RevoGrid, ui-grid-egui | Small |
+| | Built-in totals (sum, average, min, max, count), also of a selection (done) | Tabulator, TanStack, react-data-grid | Small |
 | | Fill down and fill handle | Tabulator, RevoGrid, react-data-grid | Medium |
 | | Per-column filters: text, number range, pick from values | TanStack, Tabulator, RevoGrid | Medium |
 | | Flash cells that change in live data | our own | Small |
