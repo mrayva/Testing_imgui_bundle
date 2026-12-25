@@ -331,7 +331,7 @@ int bulk() {
     h.clickAt({h.at.at({1, 1}).x, h.at.at({2, 0}).y}, 1); // a NULL cell is not the caller's to draw
     menu = h.popup();
     CHECK(menu);
-    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 6 * line + separator + line / 2 - 2});
+    h.clickAt({menu->Pos.x + 20, menu->Pos.y + db::Grid::kMenuPadding + 7 * line + separator + line / 2 - 2});
     CHECK(h.data.size() == 5); // asks first
     CHECK(h.answer("Delete rows?##grid", 1, {"Delete", "Cancel"}, 0));
     CHECK(h.data.size() == 4 && h.value(2, 0) == "<gone>");
@@ -607,17 +607,17 @@ int pending() {
                                            2 * (db::Grid::kMenuSpacing + 1) + height / 2 - 2});
         return true;
     };
-    CHECK(menu(8)); // duplicate
+    CHECK(menu(9)); // duplicate
     CHECK(h.grid.Changes().Set().added.size() == 2);
     CHECK(h.grid.Changes().Set().added[1][1] == "n4" && !h.grid.Changes().Set().added[1][0]);
-    CHECK(menu(9)); // delete
+    CHECK(menu(10)); // delete
     CHECK(h.grid.Changes().IsRemoved(4) && h.value(4, 1) == "n4");
     h.clickAt(name4);
     h.key(ImGuiKey_Enter);
     CHECK(!h.grid.Editing()); // not a row on its way out
-    CHECK(menu(9)); // restore
+    CHECK(menu(10)); // restore
     CHECK(!h.grid.Changes().IsRemoved(4));
-    CHECK(menu(9));
+    CHECK(menu(10));
 
     h.refuse = "no connection";
     const std::size_t waiting = h.grid.Changes().Count();
@@ -968,6 +968,95 @@ int flashing() {
     return 0;
 }
 
+// fill down from the keyboard, and by dragging the handle
+int fill() {
+    Harness h(8);
+    h.frames(2);
+    const auto name = [&](int id) { return h.value(id, 1).value_or("NULL"); };
+    h.click(2, 1);
+    h.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    h.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    h.key(ImGuiKey_D, ImGuiMod_Ctrl); // the top row down the block
+    CHECK(name(2) == "n2" && name(3) == "n2" && name(4) == "n2" && name(5) == "n5");
+    h.click(6, 1);
+    h.key(ImGuiKey_D, ImGuiMod_Ctrl); // one cell takes the one above
+    CHECK(name(6) == "n5");
+
+    // the handle: bottom right of the block
+    const auto handle = [&](std::uint64_t id, int column) {
+        const ImGuiTable* table = nullptr;
+        for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+            const ImGuiTable* t = GImGui->Tables.TryGetMapData(i);
+            if (t && t->LastFrameActive == ImGui::GetFrameCount()) table = t;
+        }
+        const float y = h.at.at({id, column}).y - 5 + ImGui::GetTextLineHeight();
+        return ImVec2(table->Columns[column].MaxX - 8, y - 3);
+    };
+    const auto drag = [&](ImVec2 from, ImVec2 to) {
+        h.io().AddMousePosEvent(from.x, from.y);
+        h.frame();
+        h.io().DeltaTime = 1.0f;
+        h.io().AddMouseButtonEvent(0, true);
+        h.frame();
+        h.io().AddMousePosEvent(to.x, to.y);
+        h.frames(3);
+        h.io().AddMouseButtonEvent(0, false);
+        h.frames(3);
+        h.io().DeltaTime = 1.0f / 60;
+    };
+    h.data[0].cells[1] = "a";
+    h.data[1].cells[1] = "b";
+    h.publish();
+    h.frames(2);
+    h.click(1, 1);
+    h.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    drag(handle(2, 1), h.at.at({7, 1})); // two values, over and over
+    CHECK(name(3) == "a" && name(4) == "b" && name(5) == "a" && name(6) == "b" && name(7) == "a");
+    CHECK(name(8) == "n8" && h.grid.selection.Size == 7); // all of it selected after
+
+    h.click(8, 1);
+    drag(handle(8, 1), h.at.at({6, 1})); // upwards too
+    CHECK(name(7) == "n8" && name(6) == "n8" && name(5) == "a");
+
+    h.click(3, 1);
+    drag(handle(3, 1), h.at.at({3, 2})); // sideways, into a column with choices
+    CHECK(h.value(3, 2) == "a");
+
+    h.click(4, 1); // let go inside the block, or Escape on the way: nothing
+    const std::size_t before = h.applied.size();
+    drag(handle(4, 1), h.at.at({4, 1}));
+    const ImVec2 from = handle(4, 1), to = h.at.at({7, 1});
+    h.io().AddMousePosEvent(from.x, from.y);
+    h.frame();
+    h.io().AddMouseButtonEvent(0, true);
+    h.frame();
+    h.io().AddMousePosEvent(to.x, to.y);
+    h.frames(2);
+    h.io().AddKeyEvent(ImGuiKey_Escape, true);
+    h.frame();
+    h.io().AddKeyEvent(ImGuiKey_Escape, false);
+    h.io().AddMouseButtonEvent(0, false);
+    h.frames(3);
+    CHECK(h.applied.size() == before && h.grid.selection.Contains(4));
+
+    h.click(2, 0); // a read only column has none
+    h.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    h.key(ImGuiKey_D, ImGuiMod_Ctrl);
+    CHECK(h.applied.size() == before);
+
+    // with pending changes a fill is one step
+    Harness p(6);
+    p.grid.hooks.save = [](const db::GridChangeSet&, const db::SaveDone& done) { done({}); };
+    p.frames(2);
+    p.click(1, 1);
+    for (int i = 0; i < 4; ++i) p.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    p.key(ImGuiKey_D, ImGuiMod_Ctrl);
+    CHECK(p.grid.Changes().Count() == 4);
+    p.key(ImGuiKey_Z, ImGuiMod_Ctrl);
+    CHECK(p.grid.Changes().Empty());
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -990,6 +1079,7 @@ int main() {
     if (result == 0) result = exportAndTotals();
     if (result == 0) result = columnFilters();
     if (result == 0) result = flashing();
+    if (result == 0) result = fill();
     ImGui::DestroyContext();
     return result;
 }

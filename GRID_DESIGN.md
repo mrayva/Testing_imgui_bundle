@@ -353,6 +353,14 @@ not grow with the table; rows that just move do not flash, and neither does a ro
 or one seen for the first time. A saved edit flashes too, being new data. Rows need an id that stays
 with them.
 
+## Fill
+
+Ctrl+D, or "Fill down" in the cell menu, copies the top row of the block down it; one selected row
+takes the row above. The square at the bottom right of the block can be dragged down, up or
+sideways, repeating the block's values (no counting series). Read only columns are left alone, NULL
+goes only where it is allowed, up to 100000 cells at once. It is one undo step with pending changes,
+and asks above 100 cells without.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

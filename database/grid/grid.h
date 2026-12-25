@@ -1337,6 +1337,11 @@ private:
                 continue;
             }
             ImU32 background = 0;
+            if (m_filling) {
+                if (Under(ImGui::GetCurrentTable()->Columns[col + m_offset], ImGui::GetCursorScreenPos().y)) {
+                    m_fillTo = {idx, col, 0};
+                }
+            }
             const CellChange* change = id ? m_changes.Find(id, col) : nullptr;
             bool stale = false; // the data changed under the user's change
             if (change && !removed) {
@@ -1350,6 +1355,10 @@ private:
                 if (const ImU32 flash = Flash(row, col)) {
                     background = background ? ImAlphaBlendColors(background, flash) : flash;
                 }
+            }
+            if (m_filling && InFill(idx, col)) { // where the drag would fill
+                const ImU32 fill = ImGui::GetColorU32(ImGuiCol_Header, 0.6f);
+                background = background ? ImAlphaBlendColors(background, fill) : fill;
             }
             if (background) {
                 ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, background);
@@ -1390,8 +1399,9 @@ private:
                 ImGui::SetTooltip("Changed by someone else since you edited it. Now: %s", now.c_str());
                 whole = {};
             }
+            const bool onHandle = cellMode && !edited && DrawFillHandle(idx, col, textTop);
             bool onArrow = false;
-            if (!edited && CanFollow(source, row, col)) {
+            if (!edited && !onHandle && CanFollow(source, row, col)) {
                 const bool current = cellMode && idx == m_cursor.row && col == m_cursor.column;
                 if (current || Under(ImGui::GetCurrentTable()->Columns[col + m_offset], textTop)) {
                     onArrow = LinkButton(source, row, col, textTop);
@@ -1590,6 +1600,7 @@ private:
             if (HasRange() && ImGui::MenuItem("Set NULL", nullptr, false, nullable)) {
                 m_nullRequested = true;
             }
+            if (HasRange() && ImGui::MenuItem("Fill down", "Ctrl+D", false, CanFillDown())) m_fillDownRequested = true;
         }
         if (hooks.save) {
             if (selectionEnabled) ChangeMenuItems(source, row);
@@ -1843,6 +1854,7 @@ private:
         m_rangeSortGeneration = view.sortGeneration;
         m_rangeFilterGeneration = view.filterGeneration;
         m_dragging = false;
+        m_filling = false; // the rows it was dragged over have moved
         if (sameOrder && stays(m_anchor) && stays(m_cursor)) {
             m_rangeChanged = true; // rows in between may be different ones
             return;
@@ -1932,6 +1944,10 @@ private:
 
         if (m_editor.Active() && idx == m_editRow && column == m_editor.Column()) {
             m_cellClicked = m_cellClicked || under; // the editor has the mouse here
+        } else if (OverFillHandle(idx, column, textTop) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            m_filling = true;
+            m_fillTo = {idx, column, 0};
+            m_cellClicked = true;
         } else if (under && CanEdit(column) && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
                    !(columns[column].boolean && !view.source->IsNull(row, column))) {
             MoveTo(view, idx, column, false);
@@ -2042,7 +2058,7 @@ private:
             selection.Clear();
         }
         // dragging past an edge scrolls
-        if (m_dragging) {
+        if (m_dragging || m_filling) {
             const ImVec2 mouse = ImGui::GetMousePos();
             const ImRect& clip = table->InnerClipRect;
             const float step = ImGui::GetTextLineHeightWithSpacing();
@@ -2090,6 +2106,11 @@ private:
             }
         }
         RunAction(view);
+        if (std::exchange(m_fillDownRequested, false)) FillDown(view);
+        if (m_filling && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            m_filling = false;
+            Fill(view);
+        }
         if (m_nullRequested) {
             m_nullRequested = false;
             if (HasRange()) Request(SelectedEdits(view, true));
@@ -2125,6 +2146,7 @@ private:
         }
         if (!HasRange()) return;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            if (std::exchange(m_filling, false)) return; // only the drag
             DropRange();
             selection.Clear();
             return;
@@ -2261,6 +2283,8 @@ private:
             Request(SelectedEdits(view, false));
         } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V)) {
             Paste(view);
+        } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D)) {
+            FillDown(view);
         } else if (!io.KeyCtrl && !io.KeySuper && !io.InputQueueCharacters.empty()) {
             // typing over a cell replaces its value
             std::string typed;
@@ -2331,6 +2355,137 @@ private:
             }
         }
         Request(std::move(edits));
+    }
+
+    // ---- fill ----
+
+    // rows and shown columns, first and last
+    struct Block {
+        int top, bottom, left, right;
+    };
+
+    Block Selected() const {
+        const int a = Slot(m_anchor.column), b = Slot(m_cursor.column);
+        return {std::min(m_anchor.row, m_cursor.row), std::max(m_anchor.row, m_cursor.row), std::min(a, b),
+                std::max(a, b)};
+    }
+
+    bool CanFill() const {
+        if (!selectionEnabled || !cellSelection || !HasRange() || m_editor.Active()) return false;
+        const Block block = Selected();
+        for (int slot = block.left; slot <= block.right && slot < static_cast<int>(m_shownColumns.size()); ++slot) {
+            if (CanEdit(m_shownColumns[slot])) return true;
+        }
+        return false;
+    }
+
+    bool CanFillDown() const {
+        return CanFill() && (m_anchor.row != m_cursor.row || m_cursor.row > 0); // or nothing above to take
+    }
+
+    // the handle sits in the block's bottom right cell, clear of the column's resize grip
+    bool OverFillHandle(int idx, int column, float textTop) const {
+        if (!m_mouseOnTable || !CanFill()) return false;
+        const Block block = Selected();
+        if (idx != block.bottom || Slot(column) != block.right) return false;
+        const ImRect handle = FillHandle(column, textTop);
+        return handle.Contains(m_mouse);
+    }
+
+    ImRect FillHandle(int column, float textTop) const {
+        const ImGuiTableColumn& bounds = ImGui::GetCurrentTable()->Columns[column + m_offset];
+        const float bottom = textTop + ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y;
+        return {bounds.MaxX - 13.0f, bottom - 9.0f, bounds.MaxX - 4.0f, bottom};
+    }
+
+    // true when the mouse is on it, so nothing under it answers
+    bool DrawFillHandle(int idx, int column, float textTop) {
+        if (!CanFill()) return false;
+        const Block block = Selected();
+        if (idx != block.bottom || Slot(column) != block.right) return false;
+        const bool over = m_filling || OverFillHandle(idx, column, textTop);
+        ImRect handle = FillHandle(column, textTop);
+        handle.Expand(over ? 0.0f : -1.5f);
+        ImGui::GetWindowDrawList()->AddRectFilled(handle.Min, handle.Max,
+                                                  ImGui::GetColorU32(over ? ImGuiCol_Text : ImGuiCol_CheckMark));
+        if (over && !m_filling) ImGui::SetTooltip("Drag to fill");
+        return over && !m_filling;
+    }
+
+    // what a drag to m_fillTo adds to the block: rows if the mouse left its rows, else
+    // columns if it left its columns
+    std::optional<Block> FillTarget() const {
+        if (!m_filling || !HasRange() || m_fillTo.row < 0) return std::nullopt;
+        const Block b = Selected();
+        const int slot = Slot(m_fillTo.column);
+        if (m_fillTo.row > b.bottom) return Block{b.bottom + 1, m_fillTo.row, b.left, b.right};
+        if (m_fillTo.row < b.top) return Block{m_fillTo.row, b.top - 1, b.left, b.right};
+        if (slot > b.right) return Block{b.top, b.bottom, b.right + 1, slot};
+        if (slot < b.left) return Block{b.top, b.bottom, slot, b.left - 1};
+        return std::nullopt;
+    }
+
+    bool InFill(int idx, int column) const {
+        const std::optional<Block> t = FillTarget();
+        const int slot = Slot(column);
+        return t && idx >= t->top && idx <= t->bottom && slot >= t->left && slot <= t->right;
+    }
+
+    // the target takes the source's values, over and over in both directions
+    bool Repeat(const GridView& view, const Block& from, const Block& to) {
+        const std::int64_t cells = static_cast<std::int64_t>(to.bottom - to.top + 1) * (to.right - to.left + 1);
+        if (cells > kFilledCells) {
+            m_notice = "Too many cells to fill at once.";
+            return false;
+        }
+        const auto wrap = [](int at, int first, int last) {
+            const int size = last - first + 1;
+            return first + ((at - first) % size + size) % size;
+        };
+        std::vector<CellEdit> edits;
+        std::string scratch, other;
+        for (int idx = to.top; idx <= to.bottom && idx < view.size(); ++idx) {
+            const int row = view.Row(view.Position(idx));
+            const int source = view.Row(view.Position(wrap(idx, from.top, from.bottom)));
+            for (int slot = to.left; slot <= to.right && slot < static_cast<int>(m_shownColumns.size()); ++slot) {
+                const int column = m_shownColumns[slot];
+                const int take = m_shownColumns[wrap(slot, from.left, from.right)];
+                if (!CanEdit(column)) continue;
+                const bool null = view.source->IsNull(source, take);
+                if (null && !columns[column].nullable) continue;
+                const std::string value =
+                    null ? std::string() : std::string(view.source->Value(source, take, scratch));
+                const bool wasNull = view.source->IsNull(row, column);
+                if (null == wasNull && (null || view.source->Value(row, column, other) == value)) continue;
+                edits.push_back({view.source->RowId(row), column, value, null});
+            }
+        }
+        Request(std::move(edits));
+        return true;
+    }
+
+    // the dragged handle was let go: fill, and select all of it
+    void Fill(const GridView& view) {
+        m_filling = true; // FillTarget() reads it
+        const std::optional<Block> to = FillTarget();
+        m_filling = false;
+        if (!to || !CanFill()) return;
+        const Block from = Selected();
+        if (!Repeat(view, from, *to)) return;
+        const Block all{std::min(from.top, to->top), std::max(from.bottom, to->bottom), std::min(from.left, to->left),
+                        std::max(from.right, to->right)};
+        if (all.bottom >= view.size() || all.right >= static_cast<int>(m_shownColumns.size())) return;
+        MoveTo(view, all.top, m_shownColumns[all.left], false);
+        MoveTo(view, all.bottom, m_shownColumns[all.right], true);
+    }
+
+    // the block's top row down the rest of it; a single row takes the one above
+    void FillDown(const GridView& view) {
+        if (!CanFillDown()) return;
+        Block block = Selected();
+        const int from = block.top == block.bottom ? block.top - 1 : block.top;
+        if (block.top != block.bottom) ++block.top;
+        Repeat(view, {from, from, block.left, block.right}, block);
     }
 
     // large changes are confirmed first
@@ -2775,6 +2930,9 @@ private:
     std::shared_ptr<const GridSource> m_flashSource;
     std::uint64_t m_flashData = 0, m_flashFrame = 0;
     double m_now = 0.0;
+    static constexpr std::int64_t kFilledCells = 100000;
+    bool m_filling = false, m_fillDownRequested = false; // the fill handle is held
+    Cell m_fillTo;                                       // the cell it was dragged to
     static constexpr std::size_t kPickValues = 1000; // a longer list is no way to choose
     int m_openFilter = -1;                           // column whose filter was asked for
     FilterDraft m_filtering;
