@@ -125,6 +125,20 @@ struct RowGroup {
     bool collapsed = false;
 };
 
+// a row's place in a tree
+struct TreeRow {
+    int depth = 0;
+    bool children = false;
+    bool collapsed = false;
+};
+
+// which columns make a tree of the rows: each row's id, the id of its parent (empty
+// or NULL for a root), and the column drawn indented. column -1: no tree
+struct TreeColumns {
+    int id = -1, parent = -1, column = -1;
+    bool operator==(const TreeColumns&) const = default;
+};
+
 struct GridView {
     std::shared_ptr<const GridSource> source;
     std::int64_t offset = 0;    // rows on the pages before this one
@@ -143,7 +157,14 @@ struct GridView {
     std::shared_ptr<const std::vector<int>> all;
     std::shared_ptr<const std::vector<RowGroup>> groups; // null: not grouped
     int groupBy = -1;
-    std::uint64_t groupGeneration = 0; // moves when the column or a fold does
+    std::uint64_t groupGeneration = 0; // moves when the column, the tree or a fold does
+
+    // a tree: all has the rows in tree order, those passing the filter and what they
+    // are under, and shown leaves out what is under a collapsed row
+    TreeColumns treeColumns;
+    std::shared_ptr<const std::vector<TreeRow>> forest; // as all; null: not a tree
+    std::shared_ptr<const std::vector<TreeRow>> tree;   // by display index
+    bool filtered() const { return matched != nullptr; }
 
     // moves when rows change place for another reason than sorting
     std::uint64_t Moves() const { return filterGeneration + groupGeneration; }
@@ -153,7 +174,11 @@ struct GridView {
         if (all) whole.shown = all;
         return whole;
     }
-    int total() const { return all ? static_cast<int>(all->size()) + added : size(); }
+    // rows that count: not those of a filtered tree that are only there to hold others
+    int total() const {
+        if (forest && matched) return static_cast<int>(matched->size()) + added;
+        return all ? static_cast<int>(all->size()) + added : size();
+    }
 
     int rows() const { return source ? source->RowCount() : 0; }
     int size() const { return shown ? static_cast<int>(shown->size()) + added : rows(); }
@@ -476,6 +501,41 @@ public:
         return column >= 0 && column < static_cast<int>(m_pinned.size()) && m_pinned[column];
     }
 
+    // rows under their parents: `column` is indented and has the arrow that folds.
+    // takes the place of grouping; rows are not moved by changes not yet saved. a
+    // filter keeps what matching rows are under, and unfolds all while it lasts. not
+    // for a grid with hooks.query. -1 for column takes the tree away. UI thread
+    void ShowTree(int id, int parent, int column) {
+        const int count = static_cast<int>(columns.size());
+        if (hooks.query || id >= count || parent >= count || column >= count) return;
+        const TreeColumns tree = column < 0 || id < 0 || parent < 0 ? TreeColumns{} : TreeColumns{id, parent, column};
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (tree == m_tree) return;
+            m_tree = tree;
+            m_groupBy = -1;
+            m_allCollapsed = false;
+            m_folded.clear();
+            ++m_groupGeneration;
+        }
+        RequestBuild();
+    }
+    TreeColumns Tree() const {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        return m_tree;
+    }
+    // folds or unfolds what is under a row, by its id
+    void ToggleRow(const std::string& id) {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (m_tree.column < 0) return;
+            const std::pair<bool, std::string> key{false, id};
+            if (!m_folded.erase(key)) m_folded.insert(key);
+            ++m_groupGeneration;
+        }
+        RequestBuild();
+    }
+
     // rows of the same value of a column together, under a line that folds them. -1
     // for none. UI thread
     void GroupBy(int column) {
@@ -483,7 +543,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             column = std::max(column, -1);
-            if (column == m_groupBy) return;
+            if (column == m_groupBy || m_tree.column >= 0) return;
             m_groupBy = column;
             m_allCollapsed = false;
             m_folded.clear();
@@ -506,10 +566,11 @@ public:
         }
         RequestBuild();
     }
+    // every group, or every row of a tree
     void CollapseGroups(bool collapse) {
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
-            if (m_groupBy < 0) return;
+            if (m_groupBy < 0 && m_tree.column < 0) return;
             m_allCollapsed = collapse;
             m_folded.clear();
             ++m_groupGeneration;
@@ -905,7 +966,8 @@ private:
         }
         std::map<int, Tally> result;
         std::map<int, std::vector<Tally>> grouped;
-        const GridView view = wanted.view->Whole();
+        GridView view = wanted.view->Whole();
+        if (view.forest && view.matched) view.shown = view.matched;
         std::string scratch;
         Guarded([&] {
             for (const int col : wanted.columns) {
@@ -1593,6 +1655,7 @@ private:
             if (cellMode) {
                 CellInput(view, idx, row, position, col, rowChosen, background);
             }
+            if (view.tree && col == view.treeColumns.column) TreeArrow(view, idx, row, textTop);
             if (removed) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             if (edited) {
                 DrawEditor(view, idx);
@@ -1869,10 +1932,15 @@ private:
         ImGuiTable* table = ImGui::GetCurrentTable();
         if (!table->IsContextPopupOpen) return;
         const bool pins = pinMenu && (table->Flags & ImGuiTableFlags_ScrollX);
-        const bool groups = grouping && !hooks.query;
+        const bool tree = Tree().column >= 0;
+        const bool groups = grouping && !hooks.query && !tree;
         const int column = table->ContextPopupColumn - m_offset;
-        if ((!pins && !groups) || column < 0 || column >= columnCount || !ImGui::TableBeginContextMenuPopup(table)) return;
+        if ((!pins && !groups && !tree) || column < 0 || column >= columnCount || !ImGui::TableBeginContextMenuPopup(table)) return;
         ImGui::Separator();
+        if (tree) {
+            if (ImGui::MenuItem("Expand all rows")) CollapseGroups(false);
+            if (ImGui::MenuItem("Collapse all rows")) CollapseGroups(true);
+        }
         if (groups) {
             const int by = GroupedBy();
             if (ImGui::MenuItem(by == column ? "Stop grouping" : "Group by this column")) {
@@ -1890,6 +1958,44 @@ private:
             if (ImGui::MenuItem(pinned ? "Unpin column" : "Pin column", nullptr, false, room)) PinColumn(column, !pinned);
         }
         ImGui::EndPopup();
+    }
+
+    // ---- tree rows ----
+
+    // where a row's arrow is, or would be
+    float TreeLeft(const GridView& view, int idx, int column) const {
+        const int depth = idx < static_cast<int>(view.tree->size()) ? (*view.tree)[idx].depth : 0;
+        return ImGui::GetCurrentTable()->Columns[column + m_offset].WorkMinX + depth * ImGui::GetTextLineHeight();
+    }
+
+    bool OverTreeArrow(const GridView& view, int idx, int column, float textTop) const {
+        if (!view.tree || column != view.treeColumns.column || view.filtered() ||
+            idx >= static_cast<int>(view.tree->size()) || !(*view.tree)[idx].children) {
+            return false;
+        }
+        const float left = TreeLeft(view, idx, column);
+        return Under(ImGui::GetCurrentTable()->Columns[column + m_offset], textTop) && m_mouse.x >= left &&
+               m_mouse.x < left + ImGui::GetTextLineHeight();
+    }
+
+    // indents the cell by the row's depth and draws its arrow
+    void TreeArrow(const GridView& view, int idx, int row, float textTop) {
+        const int column = view.treeColumns.column;
+        const float step = ImGui::GetTextLineHeight();
+        const float left = TreeLeft(view, idx, column);
+        const TreeRow at = idx < static_cast<int>(view.tree->size()) ? (*view.tree)[idx] : TreeRow{};
+        if (at.children) {
+            const bool over = OverTreeArrow(view, idx, column, textTop);
+            ImGui::RenderArrow(ImGui::GetWindowDrawList(), {left, textTop},
+                               ImGui::GetColorU32(over ? ImGuiCol_Text : ImGuiCol_TextDisabled),
+                               at.collapsed ? ImGuiDir_Right : ImGuiDir_Down, 0.7f);
+            if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                std::string scratch;
+                ToggleRow(std::string(view.source->Value(row, view.treeColumns.id, scratch)));
+            }
+        }
+        // a leaf lines up with its siblings that have an arrow
+        ImGui::SetCursorScreenPos({left + step, textTop});
     }
 
     // ---- row groups ----
@@ -2172,7 +2278,7 @@ private:
                 ++m_filterGeneration;
                 changed = true;
             }
-            const int by = grouping && !hooks.query && !view.groupBy.empty() ? find(view.groupBy, nullptr) : -1;
+            const int by = grouping && !hooks.query && m_tree.column < 0 && !view.groupBy.empty() ? find(view.groupBy, nullptr) : -1;
             if (by != m_groupBy) {
                 m_groupBy = by;
                 m_allCollapsed = false;
@@ -2525,6 +2631,7 @@ private:
             m_fillTo = {idx, column, 0};
             m_cellClicked = true;
         } else if (under && CanEdit(column) && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                   !OverTreeArrow(view, idx, column, textTop) &&
                    !(columns[column].boolean && !view.source->IsNull(row, column))) {
             MoveTo(view, idx, column, false);
             m_startEdit = true;
@@ -3412,6 +3519,109 @@ private:
         return ordered;
     }
 
+    // view.all: every row that passes the filter, and what it is under, each after its
+    // parent and among its siblings in the order they had. view.forest: where each is
+    static void BuildTree(GridView& view) {
+        const GridSource& source = *view.source;
+        const int rows = view.rows();
+        std::string scratch;
+        std::unordered_map<std::string, int> ids; // to position; the first of an id has it
+        ids.reserve(rows);
+        for (int position = 0; position < rows; ++position) {
+            const int row = view.Row(position);
+            if (!source.IsNull(row, view.treeColumns.id)) {
+                ids.emplace(std::string(source.Value(row, view.treeColumns.id, scratch)), position);
+            }
+        }
+        std::vector<int> parent(rows, -1);
+        std::string key;
+        for (int position = 0; position < rows; ++position) {
+            const int row = view.Row(position);
+            if (source.IsNull(row, view.treeColumns.parent)) continue;
+            key = source.Value(row, view.treeColumns.parent, scratch);
+            if (key.empty()) continue;
+            const auto it = ids.find(key);
+            if (it != ids.end() && it->second != position) parent[position] = it->second;
+        }
+        std::vector<char> kept(rows, view.matched ? 0 : 1);
+        if (view.matched) {
+            for (int position : *view.matched) {
+                for (; position >= 0 && !kept[position]; position = parent[position]) kept[position] = 1;
+            }
+        }
+        // the children of each as a list, in order
+        std::vector<int> first(rows, -1), next(rows, -1);
+        for (int position = rows - 1; position >= 0; --position) {
+            const int under = parent[position];
+            if (!kept[position] || under < 0) continue;
+            next[position] = first[under];
+            first[under] = position;
+        }
+
+        auto all = std::make_shared<std::vector<int>>();
+        auto forest = std::make_shared<std::vector<TreeRow>>();
+        std::vector<char> seen(rows, 0);
+        std::vector<std::pair<int, int>> stack; // position, depth
+        std::vector<int> children;
+        const auto walk = [&](int root) {
+            seen[root] = 1;
+            stack.emplace_back(root, 0);
+            while (!stack.empty()) {
+                const auto [position, depth] = stack.back();
+                stack.pop_back();
+                children.clear();
+                for (int child = first[position]; child >= 0; child = next[child]) {
+                    if (!seen[child]) children.push_back(child);
+                }
+                all->push_back(position);
+                forest->push_back({depth, !children.empty()});
+                for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                    seen[*it] = 1;
+                    stack.emplace_back(*it, depth + 1);
+                }
+            }
+        };
+        for (int position = 0; position < rows; ++position) {
+            if (kept[position] && parent[position] < 0) walk(position);
+        }
+        // rows whose parents go round in a circle are under no root: start one of them
+        for (int position = 0; position < rows; ++position) {
+            if (kept[position] && !seen[position]) walk(position);
+        }
+        view.all = std::move(all);
+        view.forest = std::move(forest);
+    }
+
+    // view.shown and view.tree: view.all without what is under a collapsed row
+    static void FoldTree(GridView& view, const std::set<std::pair<bool, std::string>>& folded, bool allCollapsed) {
+        // a filter unfolds, or what it found could be out of sight
+        if (view.matched || (folded.empty() && !allCollapsed)) {
+            view.shown = view.all;
+            view.tree = view.forest;
+            return;
+        }
+        auto shown = std::make_shared<std::vector<int>>();
+        auto tree = std::make_shared<std::vector<TreeRow>>();
+        std::string scratch;
+        std::pair<bool, std::string> key{false, {}};
+        int under = -1; // rows deeper than this are folded away
+        for (std::size_t i = 0; i < view.all->size(); ++i) {
+            TreeRow at = (*view.forest)[i];
+            if (under >= 0 && at.depth > under) continue;
+            under = -1;
+            const int position = (*view.all)[i];
+            if (at.children) {
+                key.second = view.source->Value(view.Row(position), view.treeColumns.id, scratch);
+                at.collapsed = allCollapsed != folded.contains(key);
+                if (at.collapsed) under = at.depth;
+            }
+            shown->push_back(position);
+            tree->push_back(at);
+        }
+        view.shown = std::move(shown);
+        view.tree = std::move(tree);
+    }
+
     // view.shown: view.all without the collapsed groups
     static void Fold(GridView& view, std::vector<RowGroup>& groups,
                      const std::set<std::pair<bool, std::string>>& folded, bool allCollapsed) {
@@ -3449,6 +3659,7 @@ private:
             next->filterGeneration = m_filterGeneration;
             next->sortGeneration = m_sortGeneration;
             next->groupBy = m_groupBy;
+            next->treeColumns = m_tree;
             next->groupGeneration = m_groupGeneration;
             sorts = m_sorts;
             folded = m_folded;
@@ -3491,7 +3702,19 @@ private:
         }
         next->shown = next->matched;
 
-        if (!served && next->source && next->groupBy >= 0) {
+        if (!served && next->source && next->treeColumns.column >= 0) {
+            Guarded([&] {
+                // a fold alone leaves the rows where they are
+                if (sameOrder && previous->filterGeneration == next->filterGeneration && previous->forest &&
+                    previous->treeColumns == next->treeColumns) {
+                    next->all = previous->all;
+                    next->forest = previous->forest;
+                } else {
+                    BuildTree(*next);
+                }
+                FoldTree(*next, folded, allCollapsed);
+            });
+        } else if (!served && next->source && next->groupBy >= 0) {
             Guarded([&] {
                 std::shared_ptr<std::vector<RowGroup>> groups;
                 // a fold alone leaves the rows where they are
@@ -3543,6 +3766,7 @@ private:
     std::string m_filter;
     std::vector<ValueFilter> m_values;
     int m_groupBy = -1;
+    TreeColumns m_tree;
     bool m_allCollapsed = false;
     std::set<std::pair<bool, std::string>> m_folded; // the other way than the rest: NULL?, value
     std::uint64_t m_groupGeneration = 0;

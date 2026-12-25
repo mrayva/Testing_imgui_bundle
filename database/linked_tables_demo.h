@@ -74,6 +74,8 @@ public:
             m_serverCustomers.AddValueFilter({0, link.value, false, link.value});
         });
 
+        ShowTeam();
+
         m_serverCustomers.AddColumn("ID", 70.0f);
         m_serverCustomers.AddColumn("Name", 120.0f);
         m_serverCustomers.AddColumn("City", 120.0f);
@@ -91,6 +93,9 @@ public:
         ImGui::EndChild();
         ImGui::TextUnformatted("Customers: sorted, filtered and paged at the source (filter applies on Enter).");
         if (ImGui::BeginChild("customers", ImVec2(0, height))) m_serverCustomers.Render();
+        ImGui::EndChild();
+        ImGui::TextUnformatted("Team: a tree, by who each reports to (click an arrow to fold).");
+        if (ImGui::BeginChild("team", ImVec2(0, height))) m_team.Render();
         ImGui::EndChild();
     }
 
@@ -179,6 +184,35 @@ private:
         m_orders.SetData(std::move(orders));
     }
 
+    void ShowTeam() {
+        m_team.EnableFilter(true);
+        m_team.EnableCellSelection(true);
+        m_team.ShowRowNumbers(true);
+        m_team.AddColumn("ID", 50.0f);
+        m_team.AddColumn("Name", 200.0f);
+        m_team.AddColumn("Reports to", 100.0f);
+        m_team.AddColumn("Budget", 90.0f);
+        m_team.Column(3).total = Total::Sum;
+        for (std::size_t column = 0; column < 4; ++column) {
+            const bool number = column != 1;
+            m_team.SetColumnTypedExtractor(column, [column, number](const AsyncTableWidget::Row& row) -> std::any {
+                if (!number) return row.columns[column];
+                return row.columns[column].empty() ? 0 : std::stoi(row.columns[column]);
+            });
+        }
+        const std::pair<const char*, int> people[] = {
+            {"Ada", 0},   {"Brook", 1}, {"Chen", 1}, {"Dara", 2},  {"Emil", 2},
+            {"Fay", 3},   {"Gus", 4},   {"Hana", 4}, {"Ivo", 0},   {"June", 9},
+        };
+        std::vector<AsyncTableWidget::Row> rows;
+        for (int id = 1; const auto& [name, boss] : people) {
+            rows.push_back({{std::to_string(id), name, boss ? std::to_string(boss) : "", std::to_string(10 * id)}});
+            rows.back().selectionId = static_cast<std::uint64_t>(id++);
+        }
+        m_team.SetData(std::move(rows));
+        m_team.ShowTree(0, 2, 1);
+    }
+
     // what would be a WHERE, an ORDER BY and a LIMIT
     void Answer(const GridQuery& query) {
         std::vector<const Customer*> found;
@@ -213,7 +247,7 @@ private:
     std::vector<Customer> m_customers;
     std::map<int, Order> m_orderRows; // by order number
     int m_nextOrder = 5000;
-    AsyncTableWidget m_orders, m_serverCustomers; // destroyed first: they call back into us
+    AsyncTableWidget m_orders, m_serverCustomers, m_team; // destroyed first: they call back into us
 #ifndef __EMSCRIPTEN__
     std::jthread m_saver; // last: joined before the tables it publishes to go
 #endif

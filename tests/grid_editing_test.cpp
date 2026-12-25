@@ -1527,6 +1527,127 @@ int rowGroups() {
     return 0;
 }
 
+int treeRows() {
+    // columns: id, name, parent ("" for a root)
+    Harness h(8);
+    h.grid.rowNumbers = true;
+    h.grid.columns[2] = {"parent", 80.0f};
+    h.grid.columns[2].flags = ImGuiTableColumnFlags_WidthFixed;
+    h.grid.columns[0].total = db::Total::Sum;
+    const char* parents[] = {"", "1", "1", "2", "2", "", "6", "gone"};
+    for (int i = 0; i < 8; ++i) h.data[i].cells[2] = parents[i];
+    h.publish();
+    const auto ids = [&] {
+        std::string out;
+        const auto view = h.grid.View();
+        for (int i = 0; i < view->size(); ++i) {
+            out += std::to_string(view->source->RowId(view->Row(view->Position(i))));
+        }
+        return out;
+    };
+    const auto depths = [&] {
+        std::string out;
+        const auto view = h.grid.View();
+        if (view->tree) {
+            for (const auto& row : *view->tree) out += std::to_string(row.depth) + (row.collapsed ? "*" : "");
+        }
+        return out;
+    };
+    h.grid.ShowTree(0, 2, 1);
+    h.frames(3);
+    // children under their parent; a parent that is not there makes a root
+    CHECK(ids() == "12453678" && depths() == "01221010");
+    CHECK(h.grid.FooterText(0) == "Sum 36");
+    CHECK(h.at.at({4, 1}).x > h.at.at({2, 1}).x && h.at.at({2, 1}).x > h.at.at({1, 1}).x);
+    CHECK(h.at.at({3, 1}).x == h.at.at({2, 1}).x); // a leaf lines up with its siblings
+
+    // the arrow folds, without opening an editor however fast it is clicked
+    const auto arrow = [&](std::uint64_t id) {
+        return ImVec2(h.at.at({id, 1}).x - 20 - ImGui::GetTextLineHeight() / 2, h.at.at({id, 1}).y);
+    };
+    h.clickAt(arrow(2));
+    CHECK(ids() == "123678" && depths() == "01*1010" && h.grid.View()->total() == 8);
+    CHECK(h.grid.FooterText(0) == "Sum 36" && std::ranges::count(h.grid.Csv(), '\n') == 9);
+    CHECK(h.grid.selection.Contains(2));
+    h.io().AddMousePosEvent(arrow(2).x, arrow(2).y);
+    h.frame();
+    for (int i = 0; i < 2; ++i) { // a double click
+        h.io().AddMouseButtonEvent(0, true);
+        h.frame();
+        h.io().AddMouseButtonEvent(0, false);
+        h.frame();
+    }
+    h.frames(3);
+    CHECK(!h.grid.Editing() && ids() == "123678"); // folded and unfolded again
+
+    h.grid.CollapseGroups(true);
+    h.frames(3);
+    CHECK(ids() == "168");
+    h.grid.ToggleRow("1");
+    h.frames(3);
+    CHECK(ids() == "12368");
+    h.publish(); // folds stay with new data
+    h.frames(3);
+    CHECK(ids() == "12368");
+
+    // a filter keeps what its rows are under, and unfolds
+    h.grid.AddValueFilter(db::ValueFilter::Range(0, "4", "4"));
+    h.frames(3);
+    CHECK(ids() == "124" && depths() == "012" && h.grid.View()->total() == 1);
+    CHECK(h.grid.FooterText(0) == "Sum 4");
+    h.grid.ClearValueFilters();
+    h.frames(3);
+    CHECK(ids() == "12368"); // as it was folded
+    h.grid.CollapseGroups(false);
+    h.frames(3);
+
+    // sorting is among siblings
+    const db::GridSort down{0, false};
+    h.grid.SetSort(&down, 1);
+    h.frames(3);
+    CHECK(ids() == "86713254");
+    h.grid.SetSort(nullptr, 0);
+    h.frames(3);
+
+    // parents in a circle still show, each once
+    h.data[0].cells[2] = "4";
+    h.data[7].cells[2] = "8"; // its own parent
+    h.publish();
+    h.frames(3);
+    CHECK(h.grid.View()->size() == 8 && ids() == "67812453");
+
+    // grouping gives way to the tree
+    h.grid.grouping = true;
+    h.grid.GroupBy(1);
+    CHECK(h.grid.GroupedBy() == -1);
+    h.grid.ShowTree(0, 2, -1);
+    h.frames(3);
+    CHECK(!h.grid.View()->tree && ids() == "12345678");
+
+    // whole rows selected: the arrow still folds, with the tree in the first column too
+    Harness rows(3);
+    rows.grid.cellSelection = false;
+    rows.data[1].cells[2] = rows.data[2].cells[2] = "1";
+    rows.publish();
+    rows.grid.ShowTree(0, 2, 0);
+    rows.frames(3);
+    rows.clickAt({rows.at.at({1, 0}).x - 20 - ImGui::GetTextLineHeight() / 2, rows.at.at({1, 0}).y});
+    CHECK(rows.grid.View()->size() == 1);
+    CHECK(rows.at.at({1, 0}).x > 0);
+
+    // many rows, deep: on the worker, and no recursion to run out of
+    Harness big(50000);
+    big.grid.columns[2] = {"parent", 80.0f};
+    big.grid.columns[2].flags = ImGuiTableColumnFlags_WidthFixed;
+    for (int i = 0; i < 50000; ++i) big.data[i].cells[2] = i ? std::to_string(i) : "";
+    big.publish();
+    big.grid.ShowTree(0, 2, 1);
+    while (big.grid.Busy()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    big.frames(3);
+    CHECK(big.grid.View()->tree && big.grid.View()->size() == 50000 && big.grid.View()->tree->back().depth == 49999);
+    return 0;
+}
+
 int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -1552,6 +1673,7 @@ int main() {
     if (result == 0) result = pinning();
     if (result == 0) result = headerGroups();
     if (result == 0) result = rowGroups();
+    if (result == 0) result = treeRows();
     ImGui::DestroyContext();
     return result;
 }
