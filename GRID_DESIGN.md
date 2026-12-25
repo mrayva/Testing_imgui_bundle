@@ -314,8 +314,12 @@ it was made from, so the owner can refuse to overwrite someone else's; a cell th
 underneath is shown in the conflict colour.
 
 Limits: sorting, filtering and the totals hook use the data, not the pending values; added rows
-sit at the end of every page and are always shown; `save` answers at once, so a database write
-must be handed to the owner's worker and its failure is not reported back into the grid.
+sit at the end of every page and are always shown.
+
+`save` gets the changes and a `done` to call from any thread: the owner writes on its worker,
+publishes the new data and then calls `done("")`, or `done(why)` to leave the changes where they
+are with the reason shown. Editing is locked meanwhile, which keeps the changes that were sent and
+the changes on screen the same. A `done` that is dropped uncalled counts as a failure.
 
 ## To decide
 

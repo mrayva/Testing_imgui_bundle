@@ -422,7 +422,9 @@ public:
     // "Go to ..." on columns with Column(i).linkTo set
     // instead of those two: changes wait in the table, with undo and redo, until Save.
     // needs a selectionId on every row that stays with it across refreshes
-    void SetSaveCallback(std::function<std::string(const GridChangeSet&)> save) { m_grid.hooks.save = std::move(save); }
+    // the callback is on the UI thread: write elsewhere, SetData(), then done("")
+    void SetSaveCallback(std::function<void(const GridChangeSet&, SaveDone)> save) { m_grid.hooks.save = std::move(save); }
+    bool IsSaving() const { return m_grid.Saving(); }
     // what that callback would be given, and whether rows can be added or deleted
     const ChangeLog& Changes() const { return m_grid.Changes(); }
     void AllowRowChanges(bool add, bool remove) {

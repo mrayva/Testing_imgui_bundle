@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <map>
+#include <thread>
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -31,7 +33,18 @@ public:
         m_orders.Column(2).date = m_orders.Column(2).time = true;
         m_orders.Column(0).readOnly = true;
         for (int i = 0; i < 8; ++i) m_orders.Column(1).options.push_back(std::to_string(101 + i));
-        m_orders.SetSaveCallback([this](const GridChangeSet& changes) { return SaveOrders(changes); });
+        m_orders.SetSaveCallback([this](const GridChangeSet& changes, const SaveDone& done) {
+#ifdef __EMSCRIPTEN__
+            done(SaveOrders(changes)); // the web build has no threads
+#else
+            // as a slow database would. the table is locked until done, so only
+            // this thread has the orders meanwhile
+            m_saver = std::jthread([this, changes, done] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                done(SaveOrders(changes));
+            });
+#endif
+        });
         for (std::size_t column = 0; column < 2; ++column) {
             m_orders.SetColumnTypedExtractor(column, [column](const AsyncTableWidget::Row& row) -> std::any {
                 return std::stoi(row.columns[column]);
@@ -144,6 +157,9 @@ private:
     std::map<int, Order> m_orderRows; // by order number
     int m_nextOrder = 5000;
     AsyncTableWidget m_orders, m_serverCustomers; // destroyed first: they call back into us
+#ifndef __EMSCRIPTEN__
+    std::jthread m_saver; // last: joined before the tables it publishes to go
+#endif
 };
 
 } // namespace db

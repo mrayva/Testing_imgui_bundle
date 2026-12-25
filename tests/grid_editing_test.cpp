@@ -5,7 +5,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK(x)                                              \
@@ -527,10 +529,10 @@ int changeLog() {
 int pending() {
     Harness h;
     std::vector<db::GridChangeSet> saved;
-    h.grid.hooks.save = [&](const db::GridChangeSet& set) {
-        if (!h.refuse.empty()) return h.refuse;
+    h.grid.hooks.save = [&](const db::GridChangeSet& set, const db::SaveDone& done) {
+        if (!h.refuse.empty()) return done(h.refuse);
         saved.push_back(set);
-        return std::string();
+        done({});
     };
     h.frames(2);
     const ImVec2 name2 = h.at.at({2, 1}); // a changed cell is no longer the owner's to draw
@@ -629,12 +631,96 @@ int pending() {
 
     // however many cells, nothing to confirm: it can be undone
     Harness many(150);
-    many.grid.hooks.save = [](const db::GridChangeSet&) { return std::string(); };
+    many.grid.hooks.save = [](const db::GridChangeSet&, const db::SaveDone& done) { done({}); };
     many.frames(2);
     many.click(1, 1);
     many.key(ImGuiKey_A, ImGuiMod_Ctrl);
     many.key(ImGuiKey_Delete);
     CHECK(many.grid.Changes().Count() > db::Grid::kConfirmAbove);
+    return 0;
+}
+
+// a save that answers later, from another thread
+int backgroundSave() {
+    // done after the grid has gone
+    db::SaveDone late;
+    {
+        Harness gone;
+        gone.grid.hooks.save = [&](const db::GridChangeSet&, db::SaveDone answer) { late = std::move(answer); };
+        gone.frames(2);
+        gone.click(2, 1);
+        gone.type("xy");
+        gone.key(ImGuiKey_Enter);
+        CHECK(!gone.grid.Editing());
+        CHECK(gone.grid.Changes().Count() == 1);
+        gone.grid.Save();
+    }
+    CHECK(late);
+    late({});
+    Harness h;
+    db::SaveDone done;
+    int calls = 0;
+    h.grid.hooks.save = [&](const db::GridChangeSet&, db::SaveDone answer) {
+        ++calls;
+        done = std::move(answer);
+    };
+    h.frames(2);
+    const ImVec2 name2 = h.at.at({2, 1});
+    const ImVec2 name3 = h.at.at({3, 1});
+    h.clickAt(name2);
+    h.type("mine");
+    h.key(ImGuiKey_Enter);
+
+    h.grid.Save();
+    h.frames(2);
+    CHECK(h.grid.Saving() && calls == 1 && h.grid.Changes().Count() == 1);
+    h.grid.Save(); // one at a time
+    h.clickAt(name3);
+    h.key(ImGuiKey_Enter);
+    h.type("x");
+    h.key(ImGuiKey_Delete);
+    h.key(ImGuiKey_Z, ImGuiMod_Ctrl);
+    h.grid.AddRow();
+    h.grid.DiscardChanges();
+    h.frames(2);
+    CHECK(calls == 1 && !h.grid.Editing() && h.grid.Changes().Count() == 1); // all locked
+    h.clickAt(name2);
+    h.key(ImGuiKey_C, ImGuiMod_Ctrl); // but still there to read
+    CHECK(std::string(ImGui::GetClipboardText()) == "mine");
+
+    std::thread([&] { done("the server said no"); }).join();
+    h.frames(2);
+    CHECK(!h.grid.Saving() && h.grid.Changes().Count() == 1 && h.grid.Changes().CanUndo());
+
+    h.grid.Save(); // again, and this time it takes
+    h.frames(2);
+    std::thread([&] {
+        for (Record& r : h.data) {
+            if (r.id == 2) r.cells[1] = "mine";
+        }
+        h.publish();
+        done({});
+        done("too late"); // only the first answer counts
+    }).join();
+    h.frames(2);
+    CHECK(!h.grid.Saving() && h.grid.Changes().Empty() && !h.grid.Changes().CanUndo());
+
+    // an owner that drops done: the changes stay, and can be saved again
+    h.clickAt(name3);
+    h.type("other");
+    h.key(ImGuiKey_Enter);
+    h.grid.Save();
+    h.frames(2);
+    CHECK(h.grid.Saving());
+    done = nullptr;
+    h.frames(2);
+    CHECK(!h.grid.Saving() && h.grid.Changes().Count() == 1);
+
+    h.grid.hooks.save = [](const db::GridChangeSet&, const db::SaveDone&) { throw std::runtime_error("boom"); };
+    h.grid.Save();
+    h.frames(2);
+    CHECK(!h.grid.Saving() && h.grid.Changes().Count() == 1);
+
     return 0;
 }
 
@@ -656,6 +742,7 @@ int main() {
     if (result == 0) result = readOnlyWithoutCallback();
     if (result == 0) result = changeLog();
     if (result == 0) result = pending();
+    if (result == 0) result = backgroundSave();
     ImGui::DestroyContext();
     return result;
 }
