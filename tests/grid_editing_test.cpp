@@ -1057,6 +1057,154 @@ int fill() {
     return 0;
 }
 
+int savedViews() {
+    using F = db::ValueFilter;
+    // the text form keeps everything, odd characters included
+    db::SavedView odd{"a\tb\\c\n"};
+    odd.text = "x\r\ny";
+    odd.columns = {{"name", 120.5f, true, db::Total::Count}};
+    odd.filters = {{"name", F::OneOf(-1, {"b\tc", "", "a"}, true)}, {"id", F::Range(-1, "2", "")}};
+    odd.sorts = {{"name", false}};
+    CHECK(db::ReadViews(db::WriteViews({odd, {"empty"}})) == (std::vector<db::SavedView>{odd, {"empty"}}));
+    CHECK(db::ReadViews("").empty() && db::ReadViews("something else\nview\ta\n").empty());
+    // bad lines are passed over
+    const auto mended = db::ReadViews("gridviews\t1\ntext\tearly\nview\ta\ncolumn\tn\tnan\t0\t99\nwhere\tn\t9\t0\tv\t\t\n"
+                                      "column\tn\twide\t0\t0\nrubbish\n");
+    CHECK(mended.size() == 1 && mended[0].filters.empty() && mended[0].columns.size() == 1);
+    CHECK(mended[0].columns[0].width == 0.0f && mended[0].columns[0].total == db::Total::None);
+
+    Harness h(12);
+    h.grid.flags = ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | ImGuiTableFlags_Hideable |
+                   ImGuiTableFlags_Sortable | ImGuiTableFlags_SortMulti | ImGuiTableFlags_SortTristate;
+    h.grid.filterEnabled = true;
+    h.grid.savedViews = true;
+    int changes = 0;
+    h.grid.hooks.viewsChanged = [&](const std::vector<db::SavedView>&) { ++changes; };
+    h.frames(3);
+    const auto table = [] {
+        ImGuiTable* found = nullptr;
+        for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+            ImGuiTable* t = GImGui->Tables.TryGetMapData(i);
+            if (t && t->LastFrameActive == ImGui::GetFrameCount()) found = t;
+        }
+        return found;
+    };
+    const auto order = [&] {
+        std::string out;
+        const ImGuiTable* t = table();
+        for (int i = 0; i < t->ColumnsCount; ++i) {
+            const int column = t->DisplayOrderToIndex[i];
+            if (t->Columns[column].IsEnabled) out += std::to_string(column) + " ";
+        }
+        return out;
+    };
+    const auto first = [&] {
+        const auto view = h.grid.View();
+        return view->size() ? view->source->RowId(view->Row(view->Position(0))) : 0;
+    };
+
+    h.grid.SaveView("plain");
+    h.frames(2);
+    CHECK(changes == 1 && h.grid.Views().size() == 1 && h.grid.Views()[0].columns.size() == 4);
+
+    // arrange it: a filter, a sort, a column moved, one hidden, one widened, a total
+    h.grid.AddValueFilter(F::Range(0, "3", "6"));
+    const db::GridSort down{0, false};
+    h.grid.SetSort(&down, 1);
+    ImGui::TableSetColumnDisplayOrder(table(), 2, 0);
+    table()->Columns[3].IsUserEnabledNextFrame = false;
+    table()->Columns[1].WidthRequest = 200.0f;
+    h.grid.columns[0].total = db::Total::Count;
+    h.frames(3);
+    CHECK(order() == "2 0 1 " && first() == 6);
+    h.grid.SaveView("narrow");
+    h.frames(2);
+    CHECK(h.grid.Views().size() == 2);
+    const db::SavedView narrow = h.grid.Views()[1];
+    CHECK(narrow.filters.size() == 1 && narrow.sorts.size() == 1 && narrow.columns[0].name == "choice");
+
+    h.grid.ApplyView("plain");
+    h.frames(4);
+    CHECK(order() == "0 1 2 3 " && first() == 1 && h.grid.View()->size() == 12);
+    CHECK(h.grid.ValueFilters().empty() && h.grid.Sorts().empty());
+    CHECK(table()->Columns[1].WidthGiven == 120.0f && h.grid.columns[0].total == db::Total::None);
+
+    h.grid.ApplyView("narrow");
+    h.frames(4);
+    CHECK(order() == "2 0 1 " && first() == 6 && h.grid.View()->size() == 4);
+    CHECK(table()->Columns[1].WidthGiven == 200.0f && h.grid.columns[0].total == db::Total::Count);
+    CHECK(table()->Columns[0].SortDirection == ImGuiSortDirection_Descending); // the header says so too
+    CHECK(h.grid.Sorts() == std::vector<db::GridSort>{down});
+
+    // columns that came and went since
+    db::SavedView stale = narrow;
+    stale.name = "stale";
+    stale.columns.insert(stale.columns.begin(), {"gone", 50.0f, true});
+    stale.filters.push_back({"gone", F::Contains(-1, "x")});
+    stale.sorts.push_back({"gone", true});
+    std::erase_if(stale.columns, [](const db::SavedView::Column& c) { return c.name == "choice"; });
+    h.grid.ApplyView("plain");
+    h.frames(3);
+    h.grid.SetViews({h.grid.Views()[0], stale});
+    h.grid.ApplyView("stale");
+    h.frames(4);
+    CHECK(order() == "0 1 2 " && h.grid.ValueFilters().size() == 1 && h.grid.Sorts().size() == 1);
+    h.grid.ApplyView("no such view");
+    h.frames(3);
+    CHECK(h.grid.View()->size() == 4);
+
+    // saved before the table has been drawn: kept until it has
+    Harness later(3);
+    later.grid.SetViews({narrow});
+    later.grid.flags = h.grid.flags;
+    Harness fresh(12);
+    fresh.grid.flags = h.grid.flags;
+    fresh.grid.SetViews({narrow});
+    const std::string name = "fresh" + fresh.table;
+    fresh.grid.ApplyView("narrow");
+    ImGui::NewFrame();
+    ImGui::Begin("w2");
+    fresh.grid.Render(name.c_str()); // a table's first frame
+    ImGui::End();
+    ImGui::Render();
+    for (int i = 0; i < 3; ++i) {
+        ImGui::NewFrame();
+        ImGui::Begin("w2");
+        fresh.grid.Render(name.c_str());
+        ImGui::End();
+        ImGui::Render();
+    }
+    CHECK(fresh.grid.View()->size() == 4 && fresh.grid.ValueFilters().size() == 1);
+
+    // the button and its popup
+    h.grid.RemoveView("stale");
+    h.grid.ClearValueFilters();
+    h.grid.filterEnabled = false;
+    h.grid.selection.Clear();
+    h.frames(3);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 button{style.WindowPadding.x + ImGui::CalcTextSize("12 rows").x + style.ItemSpacing.x + 8,
+                        ImGui::GetFrameHeight() + style.WindowPadding.y + ImGui::GetTextLineHeight() / 2};
+    h.clickAt(button);
+    CHECK(h.popup());
+    h.type("mine");
+    h.key(ImGuiKey_Enter);
+    CHECK(!h.popup() && h.grid.Views().size() == 2 && h.grid.Views()[1].name == "mine");
+
+    // a server is asked once for all of a view
+    Harness served(5);
+    std::vector<db::GridQuery> asked;
+    served.grid.hooks.query = [&](const db::GridQuery& q) { asked.push_back(q); };
+    served.grid.filterEnabled = true;
+    served.grid.SetViews({narrow});
+    served.frames(3);
+    const std::size_t before = asked.size();
+    served.grid.ApplyView("narrow");
+    served.frames(3);
+    CHECK(asked.size() == before + 1 && asked.back().values.size() == 1 && asked.back().sorts.size() == 1);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1080,6 +1228,7 @@ int main() {
     if (result == 0) result = columnFilters();
     if (result == 0) result = flashing();
     if (result == 0) result = fill();
+    if (result == 0) result = savedViews();
     ImGui::DestroyContext();
     return result;
 }

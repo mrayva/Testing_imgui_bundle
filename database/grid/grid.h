@@ -27,6 +27,7 @@
 #include "grid_source.h"
 #include "selection.h"
 #include "totals.h"
+#include "views.h"
 
 namespace db {
 
@@ -177,6 +178,9 @@ public:
         // set it for an Export CSV button: given Csv(), says where it went. on the UI
         // thread, so a large one is for a worker to write
         std::function<std::string(std::string csv)> exportCsv;
+        // the saved views after one is added or removed, to keep (see WriteViews).
+        // on the UI thread
+        std::function<void(const std::vector<SavedView>&)> viewsChanged;
         // set it and the grid stops sorting and filtering: it says what is wanted and
         // shows whatever SetSource() then brings, in that order. called on the thread
         // that made the change (usually the UI thread), so it must not block. set it
@@ -194,6 +198,9 @@ public:
     bool addRows = true;        // with hooks.save: rows can be added and duplicated
     bool deleteRows = true;     // and marked for deletion
     bool rowNumbers = false;    // a frozen first column; clicking a number selects the row
+    // a Views button: the arrangement of the grid (filters, sorts, column order,
+    // widths, hidden columns and totals) kept under a name and brought back
+    bool savedViews = false;
     // light up a cell on screen when new data brings it another value. needs a RowId
     // that stays with a row
     bool flashChanges = false;
@@ -410,6 +417,21 @@ public:
     std::string FooterText(int column) const { return TotalText(column); }
     const std::string& Summary() const { return HasRange() ? m_summary : m_noSummary; }
 
+    // the saved views. UI thread, like the calls below
+    const std::vector<SavedView>& Views() const { return m_views; }
+    void SetViews(std::vector<SavedView> views) { m_views = std::move(views); }
+    // the grid as it is now, replacing a view of the same name. done on the next
+    // Render(), which knows the columns as laid out
+    void SaveView(std::string name) {
+        if (!name.empty()) m_viewToSave = std::move(name);
+    }
+    // on the next Render() too. columns the view does not know keep their place after
+    // the others, and what it says of columns no longer there is passed over
+    void ApplyView(std::string name) { m_viewToApply = std::move(name); }
+    void RemoveView(std::string_view name) {
+        if (std::erase_if(m_views, [&](const SavedView& view) { return view.name == name; })) ViewsChanged();
+    }
+
     // what hooks.save would be given. UI thread
     const ChangeLog& Changes() const { return m_changes; }
     bool Saving() const { return m_saving != nullptr; } // until a Render() after done
@@ -510,6 +532,7 @@ public:
             }
             ImGui::PopID();
         }
+        if (savedViews) ViewsMenu(tableId);
         if (hooks.save) {
             ChangeBar(tableId);
             view = Shown(base); // as the buttons left it
@@ -554,6 +577,7 @@ public:
         for (int col = 0; col < columnCount; ++col) {
             ImGui::TableSetupColumn(columns[col].header.c_str(), columns[col].flags, columns[col].width);
         }
+        if (m_viewToApply || m_viewToSave) ArrangeViews(columnCount); // before the layout
         ImGui::TableSetupScrollFreeze(frozenColumns + m_offset, frozenRows);
         ImGui::TableHeadersRow();
         for (int col = 0; col < columnCount; ++col) {
@@ -1617,6 +1641,173 @@ private:
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Copy all as CSV")) ImGui::SetClipboardText(Csv().c_str());
+    }
+
+    // ---- saved views ----
+
+    void ViewsChanged() {
+        if (hooks.viewsChanged) hooks.viewsChanged(m_views);
+    }
+
+    void ViewsMenu(const char* tableId) {
+        ImGui::PushID(tableId);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Views")) {
+            m_viewName[0] = '\0';
+            ImGui::OpenPopup("##views");
+        }
+        if (ImGui::BeginPopup("##views")) {
+            std::string removed;
+            for (const SavedView& view : m_views) {
+                ImGui::PushID(view.name.c_str());
+                if (ImGui::SmallButton("x")) removed = view.name;
+                ImGui::SetItemTooltip("Remove this view");
+                ImGui::SameLine();
+                if (ImGui::Selectable(view.name.c_str())) ApplyView(view.name);
+                ImGui::PopID();
+            }
+            if (m_views.empty()) ImGui::TextDisabled("No saved views");
+            ImGui::Separator();
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+            const bool entered = ImGui::InputTextWithHint("##name", "name of this view", m_viewName,
+                                                          sizeof(m_viewName), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(m_viewName[0] == '\0');
+            if ((ImGui::Button("Save") || entered) && m_viewName[0] != '\0') {
+                SaveView(m_viewName);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::EndPopup();
+            if (!removed.empty()) RemoveView(removed);
+        }
+        ImGui::PopID();
+    }
+
+    // between the column setup and the layout, where the table's columns can be read
+    // and changed
+    void ArrangeViews(int columnCount) {
+        ImGuiTable* table = ImGui::GetCurrentTable();
+        // a new table puts its own defaults over anything set now: a frame later
+        if (table->IsInitializing) return;
+        if (m_viewToApply) {
+            for (const SavedView& view : m_views) {
+                if (view.name != *m_viewToApply) continue;
+                Arrange(table, view, columnCount);
+                break;
+            }
+            m_viewToApply.reset();
+        }
+        if (m_viewToSave) {
+            SavedView view = Arrangement(table, std::move(*m_viewToSave));
+            m_viewToSave.reset();
+            const auto same = std::find_if(m_views.begin(), m_views.end(),
+                                           [&](const SavedView& v) { return v.name == view.name; });
+            if (same != m_views.end()) *same = std::move(view);
+            else m_views.push_back(std::move(view));
+            ViewsChanged();
+        }
+    }
+
+    SavedView Arrangement(const ImGuiTable* table, std::string name) const {
+        SavedView view{std::move(name)};
+        for (int order = 0; order < table->ColumnsCount; ++order) {
+            const int index = table->DisplayOrderToIndex[order];
+            if (index < m_offset) continue;
+            const ImGuiTableColumn& shown = table->Columns[index];
+            const GridColumn& column = columns[index - m_offset];
+            const bool fixed = shown.Flags & ImGuiTableColumnFlags_WidthFixed;
+            view.columns.push_back({column.header, fixed ? std::max(shown.WidthRequest, 0.0f) : 0.0f,
+                                    !shown.IsUserEnabledNextFrame, column.total});
+        }
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        view.text = m_filter;
+        for (const ValueFilter& filter : m_values) {
+            if (filter.column >= 0 && filter.column < static_cast<int>(columns.size())) {
+                view.filters.push_back({columns[filter.column].header, filter});
+                view.filters.back().filter.column = -1;
+            }
+        }
+        for (const GridSort& sort : m_sorts) {
+            if (sort.column >= 0 && sort.column < static_cast<int>(columns.size())) {
+                view.sorts.push_back({columns[sort.column].header, sort.ascending});
+            }
+        }
+        return view;
+    }
+
+    void Arrange(ImGuiTable* table, const SavedView& view, int columnCount) {
+        const auto find = [&](const std::string& name, const std::vector<bool>* taken) {
+            for (int col = 0; col < columnCount; ++col) {
+                if (columns[col].header == name && (!taken || !(*taken)[col])) return col;
+            }
+            return -1;
+        };
+
+        std::vector<bool> placed(columnCount); // headers can repeat
+        int order = m_offset;
+        for (const SavedView::Column& saved : view.columns) {
+            const int col = find(saved.name, &placed);
+            if (col < 0) continue;
+            placed[col] = true;
+            ImGui::TableSetColumnDisplayOrder(table, col + m_offset, order++);
+            ImGuiTableColumn& shown = table->Columns[col + m_offset];
+            if ((table->Flags & ImGuiTableFlags_Hideable) && !(shown.Flags & ImGuiTableColumnFlags_NoHide)) {
+                shown.IsUserEnabled = shown.IsUserEnabledNextFrame = !saved.hidden;
+            }
+            if (saved.width > 0.0f && (table->Flags & ImGuiTableFlags_Resizable) &&
+                (shown.Flags & ImGuiTableColumnFlags_WidthFixed)) {
+                shown.WidthRequest = saved.width;
+                shown.AutoFitQueue = 0; // or a column still being fitted would take it back
+            }
+            columns[col].total = saved.total;
+        }
+
+        std::vector<GridSort> sorts;
+        for (const SavedView::Sort& saved : view.sorts) {
+            const int col = find(saved.column, nullptr);
+            if (col >= 0 && sorts.size() < kMaxSorts) sorts.push_back({col, saved.ascending});
+        }
+        // the arrows in the header, which would otherwise sort back
+        for (ImGuiTableColumn& shown : table->Columns) {
+            shown.SortOrder = -1;
+            shown.SortDirection = ImGuiSortDirection_None;
+        }
+        for (std::size_t i = 0; i < sorts.size(); ++i) {
+            ImGuiTableColumn& shown = table->Columns[sorts[i].column + m_offset];
+            shown.SortOrder = static_cast<ImGuiTableColumnIdx>(i);
+            shown.SortDirection = sorts[i].ascending ? ImGuiSortDirection_Ascending : ImGuiSortDirection_Descending;
+        }
+        table->IsSortSpecsDirty = table->IsSettingsDirty = true;
+        m_headerHasSort = !sorts.empty();
+
+        std::vector<ValueFilter> values;
+        for (const SavedView::Filter& saved : view.filters) {
+            const int col = find(saved.column, nullptr);
+            if (col < 0) continue;
+            values.push_back(saved.filter);
+            values.back().column = col;
+        }
+
+        const std::string text = filterEnabled ? view.text.substr(0, sizeof(m_filterBuffer) - 1) : std::string();
+        std::snprintf(m_filterBuffer, sizeof(m_filterBuffer), "%s", text.c_str());
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (text != m_filter || values != m_values) {
+                m_filter = text;
+                m_values = std::move(values);
+                ++m_filterGeneration;
+                changed = true;
+            }
+            if (sorts != m_sorts) {
+                m_sorts = std::move(sorts);
+                ++m_sortGeneration;
+                changed = true;
+            }
+        }
+        if (changed) RequestBuild(); // one for all of it, so a server is asked once
     }
 
     void FilterChips(const char* tableId) {
@@ -2940,6 +3131,10 @@ private:
     std::mutex m_valuesMutex;
     ValuesWanted m_valuesWanted;
     ValuesFound m_valuesFound;
+
+    std::vector<SavedView> m_views;
+    std::optional<std::string> m_viewToSave, m_viewToApply;
+    char m_viewName[64] = "";
 
     // last members: their threads are joined before anything they read is destroyed
     Resorter m_worker;
