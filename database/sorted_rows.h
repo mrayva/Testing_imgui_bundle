@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -48,24 +49,12 @@ public:
         job(); // the web build has no threads
 #else
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_pending = true;
-        if (m_busy) {
-            return;
-        }
+        m_job = std::move(job);
         m_busy = true;
-        m_worker = std::jthread([this, job = std::move(job)] {
-            for (;;) {
-                {
-                    std::lock_guard<std::mutex> inner(m_mutex);
-                    if (!m_pending) {
-                        m_busy = false;
-                        return;
-                    }
-                    m_pending = false;
-                }
-                job();
-            }
-        });
+        // one thread for the life of this: starting one a request meant joining the
+        // last, which can take milliseconds to leave after its work is done
+        if (!m_worker.joinable()) m_worker = std::jthread([this](std::stop_token stop) { Work(stop); });
+        m_wake.notify_one();
 #endif
     }
 
@@ -75,11 +64,28 @@ public:
     }
 
 private:
-    mutable std::mutex m_mutex;
-    bool m_pending = false;
-    bool m_busy = false;
 #ifndef __EMSCRIPTEN__
-    std::jthread m_worker;
+    void Work(std::stop_token stop) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        // on the way out, what was asked for is still done
+        while (m_wake.wait(lock, stop, [this] { return static_cast<bool>(m_job); })) {
+            {
+                const std::function<void()> job = std::exchange(m_job, {});
+                lock.unlock();
+                job();
+            } // whatever the job holds goes without the lock
+            lock.lock();
+            m_busy = static_cast<bool>(m_job);
+        }
+    }
+#endif
+
+    mutable std::mutex m_mutex;
+    bool m_busy = false;
+    std::function<void()> m_job; // the next to run
+#ifndef __EMSCRIPTEN__
+    std::condition_variable_any m_wake;
+    std::jthread m_worker; // last: joined before what it uses goes
 #endif
 };
 

@@ -3,6 +3,7 @@
 #include "database/flexbuffer_table_widget.h"
 #include "database/reactive_list_widget.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -84,6 +85,35 @@ int main() {
         CHECK(table.GetSelectedIndices() == std::vector<int>{2});
         table.SetSort(0, ImGuiSortDirection_Ascending);
         CHECK(table.GetSelectedIndices() == std::vector<int>{0});
+    }
+
+    { // one worker: asked while busy, it runs once more, and finishes that even when going
+        std::atomic<int> runs{0}, last{0};
+        std::atomic<bool> hold{true}, started{false};
+        {
+            db::Resorter worker;
+            worker.Request([&] {
+                started = true;
+                while (hold) std::this_thread::yield();
+                ++runs;
+            });
+            while (!started) std::this_thread::yield();
+            for (int i = 1; i <= 3; ++i) {
+                worker.Request([&, i] {
+                    last = i;
+                    ++runs;
+                });
+            }
+            CHECK(worker.Busy());
+            hold = false;
+            while (worker.Busy()) std::this_thread::yield();
+            CHECK(runs == 2 && last == 3); // the three collapsed into the latest
+            worker.Request([&] { ++runs; }); // and it takes more after resting
+            while (worker.Busy()) std::this_thread::yield();
+            CHECK(runs == 3);
+            worker.Request([&] { ++runs; });
+        }
+        CHECK(runs == 4);
     }
 
     { // large tables sort on the worker; destroying one mid-sort is safe
