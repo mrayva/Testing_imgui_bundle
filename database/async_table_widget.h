@@ -420,6 +420,15 @@ public:
         m_grid.hooks.removeRows = std::move(remove);
     }
     // "Go to ..." on columns with Column(i).linkTo set
+    // instead of those two: changes wait in the table, with undo and redo, until Save.
+    // needs a selectionId on every row that stays with it across refreshes
+    void SetSaveCallback(std::function<std::string(const GridChangeSet&)> save) { m_grid.hooks.save = std::move(save); }
+    // what that callback would be given, and whether rows can be added or deleted
+    const ChangeLog& Changes() const { return m_grid.Changes(); }
+    void AllowRowChanges(bool add, bool remove) {
+        m_grid.addRows = add;
+        m_grid.deleteRows = remove;
+    }
     void SetLinkCallback(std::function<void(const CellLink&)> follow) { m_grid.hooks.follow = std::move(follow); }
     // sort and filter outside the widget: it reports what is wanted, and shows what
     // SetData(rows, query.revision) brings, as ordered there. set before use

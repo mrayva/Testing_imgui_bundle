@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -28,12 +29,9 @@ public:
         m_orders.Column(1).linkTo = "customers";
         m_orders.AddColumn("Placed", 170.0f);
         m_orders.Column(2).date = m_orders.Column(2).time = true;
-        m_orders.Column(0).readOnly = m_orders.Column(1).readOnly = true;
-        m_orders.SetEditCallback([this](const std::vector<CellEdit>& edits) -> std::string {
-            for (const CellEdit& edit : edits) m_placed[edit.rowId - 5000] = edit.value;
-            ShowOrders();
-            return {};
-        });
+        m_orders.Column(0).readOnly = true;
+        for (int i = 0; i < 8; ++i) m_orders.Column(1).options.push_back(std::to_string(101 + i));
+        m_orders.SetSaveCallback([this](const GridChangeSet& changes) { return SaveOrders(changes); });
         for (std::size_t column = 0; column < 2; ++column) {
             m_orders.SetColumnTypedExtractor(column, [column](const AsyncTableWidget::Row& row) -> std::any {
                 return std::stoi(row.columns[column]);
@@ -43,7 +41,7 @@ public:
             char placed[40];
             std::snprintf(placed, sizeof(placed), "2026-%02d-%02d %02d:%02d", 1 + i % 12, 1 + (i * 7) % 28,
                           8 + i % 10, (i * 13) % 60);
-            m_placed.emplace_back(placed);
+            m_orderRows[m_nextOrder++] = {std::to_string(101 + (i * 5) % 8), placed};
         }
         ShowOrders();
         m_orders.SetLinkCallback([this](const CellLink& link) {
@@ -60,7 +58,7 @@ public:
 
     void Render() {
         const float height = ImGui::GetTextLineHeightWithSpacing() * 12;
-        ImGui::TextUnformatted("Orders: the arrow on a customer number goes to that customer; Enter on a time edits it.");
+        ImGui::TextUnformatted("Orders: changes wait until Save (Ctrl+Z undoes; right click adds and deletes rows).");
         if (ImGui::BeginChild("orders", ImVec2(0, height))) m_orders.Render();
         ImGui::EndChild();
         ImGui::TextUnformatted("Customers: sorted, filtered and paged at the source (filter applies on Enter).");
@@ -77,11 +75,36 @@ private:
         }
     };
 
+    struct Order {
+        std::string customer, placed;
+    };
+
+    // all of it or none, as a transaction would
+    std::string SaveOrders(const GridChangeSet& changes) {
+        std::map<int, Order> next = m_orderRows;
+        int number = m_nextOrder;
+        for (const CellChange& edit : changes.edits) {
+            const auto it = next.find(static_cast<int>(edit.rowId));
+            if (it == next.end()) continue;
+            if (edit.null || edit.value.empty()) return "Order " + std::to_string(it->first) + " needs a customer and a time";
+            (edit.column == 1 ? it->second.customer : it->second.placed) = edit.value;
+        }
+        for (const auto& values : changes.added) {
+            if (!values[1] || !values[2] || values[2]->empty()) return "A new order needs a customer and a time";
+            next[number++] = {*values[1], *values[2]};
+        }
+        for (const std::uint64_t id : changes.removed) next.erase(static_cast<int>(id));
+        m_orderRows = std::move(next);
+        m_nextOrder = number;
+        ShowOrders();
+        return {};
+    }
+
     void ShowOrders() {
         std::vector<AsyncTableWidget::Row> orders;
-        for (int i = 0; i < static_cast<int>(m_placed.size()); ++i) {
-            orders.push_back({{std::to_string(5000 + i), std::to_string(101 + (i * 5) % 8), m_placed[i]}});
-            orders.back().selectionId = 5000 + i;
+        for (const auto& [number, order] : m_orderRows) {
+            orders.push_back({{std::to_string(number), order.customer, order.placed}});
+            orders.back().selectionId = number;
         }
         m_orders.SetData(std::move(orders));
     }
@@ -118,7 +141,8 @@ private:
     }
 
     std::vector<Customer> m_customers;
-    std::vector<std::string> m_placed; // by order, from 5000
+    std::map<int, Order> m_orderRows; // by order number
+    int m_nextOrder = 5000;
     AsyncTableWidget m_orders, m_serverCustomers; // destroyed first: they call back into us
 };
 
