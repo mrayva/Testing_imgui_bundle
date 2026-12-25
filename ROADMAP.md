@@ -21,7 +21,7 @@ server-side sort, filter and paging, links, footer hook, themes.
 | | Add, duplicate and delete rows as pending changes | egui-data-table, Tabulator | Medium |
 | 2. Everyday tools | Export the view to CSV (done) | RevoGrid, ui-grid-egui | Small |
 | | Built-in totals (sum, average, min, max, count), also of a selection (done) | Tabulator, TanStack, react-data-grid | Small |
-| | Fill down and fill handle | Tabulator, RevoGrid, react-data-grid | Medium |
+| | Fill down and fill handle (done) | Tabulator, RevoGrid, react-data-grid | Medium |
 | | Per-column filters: text, number range, pick from values (done) | TanStack, Tabulator, RevoGrid | Medium |
 | | Flash cells that change in live data (done) | our own | Small |
 | 3. Layout | Saved views: filters, sorts, layout | Tabulator, ui-grid-egui | Small to medium |
