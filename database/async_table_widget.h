@@ -157,6 +157,14 @@ public:
     /**
      * @brief Column configuration with advanced features
      */
+    // a picture drawn before a cell's text: a texture, or the part of one between the uvs
+    struct CellIcon {
+        ImTextureRef texture{}; // none: nothing is drawn
+        ImVec2 size{16, 16};    // scaled down to a line of text if taller
+        ImVec2 uv0{0, 0}, uv1{1, 1};
+    };
+    using IconProvider = std::function<CellIcon(const Row&)>;
+
     struct ColumnConfig {
         std::string header;
         float width = 0.0f; // 0 = auto-size
@@ -176,6 +184,7 @@ public:
         // Optional: Icon texture for this column's cells
         ImTextureID iconTexture = 0; // nullptr is not valid for ImTextureID (it's unsigned long long)
         ImVec2 iconSize = ImVec2(16, 16);
+        IconProvider iconOf; // an icon by row, in place of iconTexture
 
         // Optional: Enum converter (maps string value to display text)
         std::function<std::string(const std::string&)> enumFormatter;
@@ -319,11 +328,20 @@ private:
         if (config.cellRenderer && config.cellRenderer(row, col)) {
             return true;
         }
-        if (config.iconTexture) {
-            ImGui::Image(config.iconTexture, config.iconSize);
-            ImGui::SameLine();
+        if (config.iconOf) {
+            DrawIcon(config.iconOf(row));
+        } else if (config.iconTexture) {
+            DrawIcon({config.iconTexture, config.iconSize});
         }
         return false;
+    }
+
+    // rows are all one line high, which scrolling relies on: a taller icon is scaled down
+    static void DrawIcon(const CellIcon& icon) {
+        if ((!icon.texture._TexData && icon.texture._TexID == ImTextureID_Invalid) || icon.size.y <= 0.0f) return;
+        const float scale = std::min(1.0f, ImGui::GetTextLineHeight() / icon.size.y);
+        ImGui::Image(icon.texture, {icon.size.x * scale, icon.size.y * scale}, icon.uv0, icon.uv1);
+        ImGui::SameLine();
     }
 
 public:
@@ -722,12 +740,20 @@ public:
      * @brief Set icon texture for a specific column
      * @param colIndex Column index
      * @param texture ImTextureID (nullptr to remove icon)
-     * @param size Icon size in pixels
+     * @param size Icon size in pixels; scaled down to the height of a row
      */
     void SetColumnIcon(size_t colIndex, ImTextureID texture, ImVec2 size = ImVec2(16, 16)) {
         if (colIndex < m_columns.size()) {
             m_columns[colIndex].iconTexture = texture;
             m_columns[colIndex].iconSize = size;
+        }
+    }
+
+    // an icon that depends on the row. return a CellIcon with no texture for none.
+    // called for each cell on screen, every frame; nullptr takes the icons away
+    void SetColumnIcons(size_t colIndex, IconProvider provider) {
+        if (colIndex < m_columns.size()) {
+            m_columns[colIndex].iconOf = std::move(provider);
         }
     }
 
