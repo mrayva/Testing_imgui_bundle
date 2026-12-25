@@ -321,6 +321,18 @@ publishes the new data and then calls `done("")`, or `done(why)` to leave the ch
 are with the reason shown. Editing is locked meanwhile, which keeps the changes that were sent and
 the changes on screen the same. A `done` that is dropped uncalled counts as a failure.
 
+## Export and totals
+
+`Csv()` gives the view as shown: sorted and filtered rows, the columns left visible in their order,
+pending values and added rows, without rows marked for deletion. "Copy all as CSV" in the cell menu
+puts it on the clipboard, and `hooks.exportCsv` adds an Export CSV button. It is built on the UI
+thread.
+
+`GridColumn::total` (or the cell menu's Total) shows a count, sum, average, minimum or maximum
+under a column, over the rows that pass the filter, worked out from the data rather than pending
+changes and on a worker above 20000 rows. A selected block shows its sum, average, minimum and
+maximum beside the row count, up to 200000 cells. A paged grid exports and totals its page.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <exception>
@@ -23,6 +24,7 @@
 #include "editing.h"
 #include "grid_source.h"
 #include "selection.h"
+#include "totals.h"
 
 namespace db {
 
@@ -39,6 +41,8 @@ struct GridColumn {
     std::vector<std::string> options = {};    // edited by picking one of these
     // what this column's values point at, for "Go to ..." (needs hooks.follow)
     std::string linkTo = {};
+    // shown under the column, over the rows that pass the filter. also set from the menu
+    Total total = Total::None;
 };
 
 
@@ -175,6 +179,9 @@ public:
         // letting every copy of done go without calling it counts as a failure
         std::function<void(const GridChangeSet&, SaveDone done)> save;
         std::function<void(const CellLink&)> follow;
+        // set it for an Export CSV button: given Csv(), says where it went. on the UI
+        // thread, so a large one is for a worker to write
+        std::function<std::string(std::string csv)> exportCsv;
         // set it and the grid stops sorting and filtering: it says what is wanted and
         // shows whatever SetSource() then brings, in that order. called on the thread
         // that made the change (usually the UI thread), so it must not block. set it
@@ -317,7 +324,39 @@ public:
     // the whole value of the current cell, to read or edit, wherever the owner puts it.
     // needs cellSelection. text being edited stays with its cell until applied or reverted.
     // UI thread
+    // the view as shown: its rows in order, the columns that are not hidden, left to
+    // right, with changes not yet saved and without rows marked for deletion. a NULL is
+    // empty, an empty string "". paged grids have only the page. UI thread
+    std::string Csv() {
+        const std::shared_ptr<const GridView> view = Shown(View());
+        std::vector<int> order = m_exportColumns;
+        if (order.empty()) { // not drawn yet
+            for (int i = 0; i < static_cast<int>(columns.size()); ++i) order.push_back(i);
+        }
+        std::string out, scratch;
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            if (i > 0) out += ',';
+            const std::string& header = columns[order[i]].header;
+            AppendCsv(out, std::string_view(header).substr(0, header.find("##")));
+        }
+        out += '\n';
+        for (int idx = 0; view->source && idx < view->size(); ++idx) {
+            const int row = view->Row(view->Position(idx));
+            if (!m_changes.Empty() && m_changes.IsRemoved(view->source->RowId(row))) continue;
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                if (i > 0) out += ',';
+                if (view->source->IsNull(row, order[i])) continue;
+                const std::string_view value = view->source->Value(row, order[i], scratch);
+                if (value.empty()) out += "\"\"";
+                else AppendCsv(out, value);
+            }
+            out += '\n';
+        }
+        return out;
+    }
+
     void RenderInspector() {
+
         ImGui::PushID(this);
         Inspector();
         ImGui::PopID();
@@ -366,6 +405,9 @@ public:
     }
 
     bool Editing() const { return m_editor.Active(); }
+    // the figure under a column, and those of the selected block, as shown
+    std::string FooterText(int column) const { return TotalText(column); }
+    const std::string& Summary() const { return HasRange() ? m_summary : m_noSummary; }
 
     // what hooks.save would be given. UI thread
     const ChangeLog& Changes() const { return m_changes; }
@@ -456,6 +498,17 @@ public:
         if (hooks.status) {
             hooks.status();
         }
+        if (cellSelection) SelectionSummary(view);
+        if (hooks.exportCsv) {
+            ImGui::PushID(tableId);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Export CSV")) m_exported = hooks.exportCsv(Csv());
+            if (!m_exported.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", m_exported.c_str());
+            }
+            ImGui::PopID();
+        }
         if (hooks.save) {
             ChangeBar(tableId);
             view = Shown(base); // as the buttons left it
@@ -478,7 +531,11 @@ public:
             ImGui::TextDisabled("(first %d of %d columns)", columnCount, static_cast<int>(columns.size()));
         }
         // the footer is drawn under the scrolling area, so it stays put
-        const bool footer = hooks.footer && base->source;
+        bool totals = false;
+        for (int col = 0; col < columnCount; ++col) totals = totals || columns[col].total != Total::None;
+        if (totals) RequestTotals(base);
+        const bool footer = (hooks.footer || totals) && base->source;
+
         const float footerHeight =
             footer ? ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2 : 0.0f;
         if (columnCount == 0 ||
@@ -510,6 +567,14 @@ public:
 
         const bool popupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         ReadMouse(popupOpen);
+        m_exportColumns.clear();
+        {
+            const ImGuiTable* table = ImGui::GetCurrentTable();
+            for (int order = m_offset; order < columnCount + m_offset; ++order) {
+                const int column = table->DisplayOrderToIndex[order];
+                if (table->Columns[column].IsEnabled) m_exportColumns.push_back(column - m_offset);
+            }
+        }
         const bool rowSelection = selectionEnabled && !cellSelection;
         const bool cellMode = selectionEnabled && cellSelection;
         if (cellMode) {
@@ -644,6 +709,101 @@ private:
             m_changes.Clear();
         } else {
             m_notice = std::move(error); // the changes are still there to try again
+        }
+    }
+
+    struct TotalsWanted {
+        std::shared_ptr<const GridView> view;
+        std::vector<int> columns;
+    };
+
+    // asks again only when the rows or the columns totalled have changed. they are worked
+    // out from the data, not the changes waiting, off the UI thread when there is much of it
+    void RequestTotals(const std::shared_ptr<const GridView>& view) {
+        std::vector<int> wanted;
+        for (int col = 0; col < static_cast<int>(columns.size()) && col < kMaxColumns; ++col) {
+            if (columns[col].total != Total::None) wanted.push_back(col);
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_totalsMutex);
+            if (view == m_totalsWanted.view && wanted == m_totalsWanted.columns) return;
+            m_totalsWanted = {view, std::move(wanted)};
+        }
+        const auto job = [this] { AddUp(); };
+        if (view->size() <= static_cast<int>(Resorter::kInlineRows) && !m_totalsWorker.Busy()) {
+            job();
+        } else {
+            m_totalsWorker.Request(job);
+        }
+    }
+
+    void AddUp() {
+        TotalsWanted wanted;
+        {
+            std::lock_guard<std::mutex> lock(m_totalsMutex);
+            wanted = m_totalsWanted;
+        }
+        std::map<int, Tally> result;
+        const GridView& view = *wanted.view;
+        std::string scratch;
+        Guarded([&] {
+            for (const int col : wanted.columns) {
+                Tally& tally = result[col];
+                for (int idx = 0; view.source && idx < view.size(); ++idx) {
+                    const int row = view.Row(view.Position(idx));
+                    if (!view.source->IsNull(row, col)) tally.Add(view.source->Value(row, col, scratch));
+                }
+            }
+        });
+        std::lock_guard<std::mutex> lock(m_totalsMutex);
+        m_totals = std::move(result);
+    }
+
+    // empty until worked out; the last figure stays up while a new one is on its way
+    std::string TotalText(int column) const {
+        std::lock_guard<std::mutex> lock(m_totalsMutex);
+        const auto it = m_totals.find(column);
+        return it == m_totals.end() ? std::string() : it->second.Text(columns[column].total);
+    }
+
+    // as a spreadsheet's status bar does, for a block of more than one cell
+    void SelectionSummary(const std::shared_ptr<const GridView>& view) {
+        if (!HasRange() || (m_anchor.row == m_cursor.row && m_anchor.column == m_cursor.column)) {
+            m_summary.clear();
+            m_summed.reset();
+            return;
+        }
+        const int top = std::min(m_anchor.row, m_cursor.row), bottom = std::max(m_anchor.row, m_cursor.row);
+        const int a = Slot(m_anchor.column), b = Slot(m_cursor.column);
+        const int left = std::min(a, b), right = std::max(a, b);
+        if (bottom >= view->size() || right >= static_cast<int>(m_shownColumns.size())) return; // until next frame
+        const std::array<std::int64_t, 4> block{top, bottom, left, right};
+        if (view != m_summed || block != m_summedBlock || m_shownColumns != m_summedColumns) {
+            m_summed = view;
+            m_summedBlock = block;
+            m_summedColumns = m_shownColumns;
+            m_summary.clear();
+            const std::int64_t cells = static_cast<std::int64_t>(bottom - top + 1) * (right - left + 1);
+            Tally tally;
+            std::string scratch;
+            for (int idx = top; cells <= kSummedCells && idx <= bottom; ++idx) {
+                const int row = view->Row(view->Position(idx));
+                for (int slot = left; slot <= right; ++slot) {
+                    const int col = m_shownColumns[slot];
+                    if (!view->source->IsNull(row, col)) tally.Add(view->source->Value(row, col, scratch));
+                }
+            }
+            if (cells > kSummedCells) {
+                m_summary = std::to_string(cells) + " cells";
+            } else if (tally.numbers > 1) {
+                for (const Total total : {Total::Sum, Total::Average, Total::Min, Total::Max}) {
+                    m_summary += (m_summary.empty() ? "| " : "  ") + tally.Text(total);
+                }
+            }
+        }
+        if (!m_summary.empty()) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted(m_summary.c_str());
         }
     }
 
@@ -808,7 +968,12 @@ private:
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(min, max, m_colors.footer);
         for (const FooterCell& cell : cells) {
-            const std::string_view text = hooks.footer(source, cell.column);
+            std::string_view text = hooks.footer ? hooks.footer(source, cell.column) : std::string_view();
+            std::string total; // the owner's word goes before ours
+            if (text.empty() && columns[cell.column].total != Total::None) {
+                total = TotalText(cell.column);
+                text = total;
+            }
             draw->PushClipRect({cell.clipMin, min.y}, {cell.clipMax, max.y}, true);
             draw->AddText({cell.textX, min.y + ImGui::GetStyle().CellPadding.y},
                           m_colors.footerText, text.data(), text.data() + text.size());
@@ -1122,6 +1287,15 @@ private:
             const std::string label = "Delete " + std::to_string(selection.Size) + " row(s)";
             if (ImGui::MenuItem(label.c_str())) m_removeRequested = true;
         }
+        ImGui::Separator();
+        if (cell && ImGui::BeginMenu("Total")) {
+            for (int i = 0; i < static_cast<int>(std::size(kTotalNames)); ++i) {
+                const Total total = static_cast<Total>(i);
+                if (ImGui::MenuItem(kTotalNames[i], nullptr, columns[column].total == total)) columns[column].total = total;
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Copy all as CSV")) ImGui::SetClipboardText(Csv().c_str());
     }
 
     void FilterChips(const char* tableId) {
@@ -2275,8 +2449,21 @@ private:
     std::uint64_t m_goTo = 0;           // id of a row just added
     RowAction m_action = RowAction::None;
 
-    // last member: its thread is joined before anything it reads is destroyed
+    static constexpr std::int64_t kSummedCells = 200000; // more would be felt while dragging
+    std::vector<int> m_exportColumns;                    // as last drawn, left to right
+    std::string m_exported;                              // what exportCsv said
+    std::shared_ptr<const GridView> m_summed;            // what m_summary is of
+    std::array<std::int64_t, 4> m_summedBlock{};
+    std::vector<int> m_summedColumns;
+    std::string m_summary;
+    const std::string m_noSummary;
+    mutable std::mutex m_totalsMutex;
+    TotalsWanted m_totalsWanted;
+    std::map<int, Tally> m_totals;
+
+    // last members: their threads are joined before anything they read is destroyed
     Resorter m_worker;
+    Resorter m_totalsWorker;
 };
 
 } // namespace db

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <thread>
 #include <algorithm>
@@ -32,6 +34,8 @@ public:
         m_orders.AddColumn("Placed", 170.0f);
         m_orders.Column(2).date = m_orders.Column(2).time = true;
         m_orders.Column(0).readOnly = true;
+        m_orders.Column(0).total = Total::Count;
+        m_orders.SetExportCallback([](const std::string& csv) { return Export("orders", csv); });
         for (int i = 0; i < 8; ++i) m_orders.Column(1).options.push_back(std::to_string(101 + i));
         m_orders.SetSaveCallback([this](const GridChangeSet& changes, const SaveDone& done) {
 #ifdef __EMSCRIPTEN__
@@ -87,6 +91,21 @@ private:
             return column == 0 ? std::to_string(id) : column == 1 ? name : city;
         }
     };
+
+    // a file not there yet, so nothing is overwritten
+    static std::string Export(const std::string& name, const std::string& csv) {
+#ifdef __EMSCRIPTEN__
+        ImGui::SetClipboardText(csv.c_str()); // a browser has no folder to write to
+        return name + " copied to the clipboard";
+#else
+        std::string path = name + ".csv";
+        for (int n = 2; std::filesystem::exists(path); ++n) path = name + "-" + std::to_string(n) + ".csv";
+        std::ofstream file(path, std::ios::binary);
+        file << csv;
+        file.close();
+        return file ? "saved " + path : "could not write " + path;
+#endif
+    }
 
     struct Order {
         std::string customer, placed;

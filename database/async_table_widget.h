@@ -446,6 +446,9 @@ public:
     // in place of the colors taken from ImGui's style
     void SetColors(const GridColors& colors) { m_grid.colors = colors; }
 
+    void SetExportCallback(std::function<std::string(std::string csv)> save) { m_grid.hooks.exportCsv = std::move(save); }
+    std::string Csv() { return m_grid.Csv(); }
+
     // the current cell's whole value, to read or edit; put it where you like
     void RenderInspector() { m_grid.RenderInspector(); }
 

@@ -1,6 +1,8 @@
 // editing through mouse and keyboard events, including data that changes underneath
 #include "database/grid/grid.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -724,6 +726,88 @@ int backgroundSave() {
     return 0;
 }
 
+// the view as CSV, and figures under it and of a selection
+int exportAndTotals() {
+    db::Tally tally;
+    for (const char* value : {"2", "3.5", "x", "", "-1", "inf", "7 "}) tally.Add(value);
+    CHECK(tally.values == 7 && tally.numbers == 3);
+    CHECK(tally.Text(db::Total::Sum) == "Sum 4.5" && tally.Text(db::Total::Average) == "Average 1.5");
+    CHECK(tally.Text(db::Total::Min) == "Min -1" && tally.Text(db::Total::Max) == "Max 3.5");
+    CHECK(db::Tally{}.Text(db::Total::Sum).empty() && db::Tally{}.Text(db::Total::Count) == "Count 0");
+
+    Harness h(3);
+    h.data[0].cells[1] = "a,\"b\"";
+    h.data[1].cells[1] = "";
+    h.data[2].cells[1].reset();
+    h.publish();
+    h.frames(2);
+    CHECK(h.grid.Csv() == "id,name,choice,date\n"
+                          "1,\"a,\"\"b\"\"\",red,2026-03-10 08:30\n"
+                          "2,\"\",red,2026-03-10 08:30\n"
+                          "3,,red,2026-03-10 08:30\n");
+
+    const db::GridSort down{0, false};
+    h.grid.SetSort(&down, 1);
+    h.grid.AddValueFilter({1, "", true, "NULL"});
+    h.frames(2);
+    CHECK(h.grid.Csv() == "id,name,choice,date\n3,,red,2026-03-10 08:30\n");
+    h.grid.ClearValueFilters();
+    h.frames(2);
+    CHECK(h.grid.Csv().find("\n3,") < h.grid.Csv().find("\n1,"));
+
+    // as shown: pending values and added rows, not the rows going
+    Harness p(3);
+    std::string given;
+    p.grid.hooks.save = [](const db::GridChangeSet&, const db::SaveDone& done) { done({}); };
+    p.grid.hooks.exportCsv = [&](std::string csv) {
+        given = std::move(csv);
+        return std::string("written");
+    };
+    p.frames(2);
+    p.click(2, 1);
+    p.type("zz");
+    p.key(ImGuiKey_Enter);
+    p.grid.AddRow();
+    p.frames(3);
+    p.key(ImGuiKey_Escape);
+    CHECK(p.grid.Csv().find("2,zz,") != std::string::npos);
+    const std::string shown = p.grid.Csv();
+    CHECK(std::count(shown.begin(), shown.end(), '\n') == 5);
+
+    // totals: the column's own, over what passes the filter
+    Harness t(4);
+    t.grid.columns[0].total = db::Total::Sum;
+    const auto drawn = [&] {
+        t.frames(3);
+        return t.grid.FooterText(0);
+    };
+    CHECK(drawn() == "Sum 10");
+    t.grid.columns[0].total = db::Total::Max;
+    CHECK(drawn() == "Max 4");
+    t.grid.AddValueFilter({1, "n2", false, "n2"});
+    CHECK(drawn() == "Max 2");
+    t.grid.ClearValueFilters();
+    t.grid.columns[0].total = db::Total::None;
+    CHECK(drawn().empty());
+
+    // a large table is added up off the UI thread
+    Harness large(30000);
+    large.grid.columns[0].total = db::Total::Count;
+    large.frames(2);
+    for (int i = 0; i < 200 && large.grid.FooterText(0).empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        large.frame();
+    }
+    CHECK(large.grid.FooterText(0) == "Count 30000");
+
+    // the selection adds up beside the row count
+    t.click(2, 0);
+    CHECK(t.grid.Summary().empty()); // one cell says it itself
+    t.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    CHECK(t.grid.Summary() == "| Sum 5  Average 2.5  Min 2  Max 3");
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -743,6 +827,7 @@ int main() {
     if (result == 0) result = changeLog();
     if (result == 0) result = pending();
     if (result == 0) result = backgroundSave();
+    if (result == 0) result = exportAndTotals();
     ImGui::DestroyContext();
     return result;
 }
