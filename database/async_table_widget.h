@@ -475,6 +475,10 @@ public:
     void LoadViews(std::string_view text) { m_grid.SetViews(ReadViews(text)); }
     void SaveView(std::string name) { m_grid.SaveView(std::move(name)); }
     void ApplyView(std::string name) { m_grid.ApplyView(std::move(name)); }
+    // rows of one value of a column together, with subtotals in each group's line.
+    // the header's menu chooses the column, or GroupBy() here; -1 for none
+    void EnableGrouping(bool on = true) { m_grid.grouping = on; }
+    void GroupBy(int column) { m_grid.GroupBy(column); }
     // as the header menu's Pin column. needs EnableHorizontalScroll() to hold it
     void PinColumn(int column, bool pinned = true) { m_grid.PinColumn(column, pinned); }
 

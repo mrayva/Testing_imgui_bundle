@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <string>
 #include <string_view>
@@ -115,6 +116,15 @@ struct CellLink {
 
 // what a grid shows: a source, the order of its rows, and which of them pass the filter.
 // immutable once published
+// the rows of one value of the column the grid is grouped by
+struct RowGroup {
+    std::string value;
+    bool null = false;
+    int start = 0, count = 0; // its rows in GridView::all, folded or not
+    int first = 0;            // display index of the first one shown, or of what follows
+    bool collapsed = false;
+};
+
 struct GridView {
     std::shared_ptr<const GridSource> source;
     std::int64_t offset = 0;    // rows on the pages before this one
@@ -126,6 +136,24 @@ struct GridView {
     std::uint64_t filterGeneration = 0; // moves when filter or values do
     std::uint64_t sortGeneration = 0;
     int added = 0; // rows at the end that are not in the data yet: shown whatever the filter
+
+    // grouped: all has the rows that pass the filter, group after group, and shown
+    // leaves out those of collapsed groups
+    std::shared_ptr<const std::vector<int>> matched; // what passed the filter, ungrouped
+    std::shared_ptr<const std::vector<int>> all;
+    std::shared_ptr<const std::vector<RowGroup>> groups; // null: not grouped
+    int groupBy = -1;
+    std::uint64_t groupGeneration = 0; // moves when the column or a fold does
+
+    // moves when rows change place for another reason than sorting
+    std::uint64_t Moves() const { return filterGeneration + groupGeneration; }
+    // with collapsed rows too
+    GridView Whole() const {
+        GridView whole = *this;
+        if (all) whole.shown = all;
+        return whole;
+    }
+    int total() const { return all ? static_cast<int>(all->size()) + added : size(); }
 
     int rows() const { return source ? source->RowCount() : 0; }
     int size() const { return shown ? static_cast<int>(shown->size()) + added : rows(); }
@@ -203,6 +231,9 @@ public:
     // a Views button: the arrangement of the grid (filters, sorts, column order,
     // widths, hidden columns and totals) kept under a name and brought back
     bool savedViews = false;
+    // the header's menu can group rows by a column, with subtotals in each group's
+    // line. not for a grid with hooks.query
+    bool grouping = false;
     // light up a cell on screen when new data brings it another value. needs a RowId
     // that stays with a row
     bool flashChanges = false;
@@ -340,7 +371,7 @@ public:
     // right, with changes not yet saved and without rows marked for deletion. a NULL is
     // empty, an empty string "". paged grids have only the page. UI thread
     std::string Csv() {
-        const std::shared_ptr<const GridView> view = Shown(View());
+        const auto view = std::make_shared<const GridView>(Shown(View())->Whole());
         std::vector<int> order = m_exportColumns;
         if (order.empty()) { // not drawn yet
             for (int i = 0; i < static_cast<int>(columns.size()); ++i) order.push_back(i);
@@ -445,6 +476,56 @@ public:
         return column >= 0 && column < static_cast<int>(m_pinned.size()) && m_pinned[column];
     }
 
+    // rows of the same value of a column together, under a line that folds them. -1
+    // for none. UI thread
+    void GroupBy(int column) {
+        if (hooks.query || column >= static_cast<int>(columns.size())) return;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            column = std::max(column, -1);
+            if (column == m_groupBy) return;
+            m_groupBy = column;
+            m_allCollapsed = false;
+            m_folded.clear();
+            ++m_groupGeneration;
+        }
+        RequestBuild();
+    }
+    int GroupedBy() const {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        return m_groupBy;
+    }
+    // folds or unfolds the group of a value, as a click on its line does
+    void ToggleGroup(const std::string& value, bool null = false) {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (m_groupBy < 0) return;
+            const std::pair<bool, std::string> key{null, null ? std::string() : value};
+            if (!m_folded.erase(key)) m_folded.insert(key);
+            ++m_groupGeneration;
+        }
+        RequestBuild();
+    }
+    void CollapseGroups(bool collapse) {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if (m_groupBy < 0) return;
+            m_allCollapsed = collapse;
+            m_folded.clear();
+            ++m_groupGeneration;
+        }
+        RequestBuild();
+    }
+    // a group's figure under a column, as shown on its line
+    std::string GroupTotalText(int group, int column) const {
+        const std::shared_ptr<const GridView> view = View();
+        std::lock_guard<std::mutex> lock(m_totalsMutex);
+        if (!view->groups || m_groupTotalsOf != view->groups) return {};
+        const auto it = m_groupTotals.find(column);
+        if (it == m_groupTotals.end() || group < 0 || group >= static_cast<int>(it->second.size())) return {};
+        return it->second[group].Text(columns[column].total);
+    }
+
     // a label of the group row: the columns it is over, and where it was drawn
     struct HeaderGroup {
         std::vector<int> columns; // left to right
@@ -528,9 +609,9 @@ public:
         if (paged) {
             Pager(tableId, size - view->added);
         } else if (selectionEnabled && selection.Size > 0) {
-            ImGui::Text("%d rows (%d selected)", size, selection.Size);
+            ImGui::Text("%d rows (%d selected)", view->total(), selection.Size);
         } else {
-            ImGui::Text("%d rows", size);
+            ImGui::Text("%d rows", view->total());
         }
 
         if (Waiting()) {
@@ -628,7 +709,7 @@ public:
         }
         ReadSortClicks();
         ReadPins(columnCount);
-        if (pinMenu) PinMenu(columnCount);
+        if (pinMenu || grouping) HeaderMenu(columnCount);
 
         const bool popupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         ReadMouse(popupOpen);
@@ -674,10 +755,10 @@ public:
                                                       ImGuiMultiSelectFlags_BoxSelect1d,
                                                   selection.Size, size);
             // sorting and filtering move rows, so the shift-click anchor index means nothing
-            if (view->sortGeneration != m_drawnSortGeneration || view->filterGeneration != m_drawnFilterGeneration) {
+            if (view->sortGeneration != m_drawnSortGeneration || view->Moves() != m_drawnFilterGeneration) {
                 multiSelect->RangeSrcReset = true;
                 m_drawnSortGeneration = view->sortGeneration;
-                m_drawnFilterGeneration = view->filterGeneration;
+                m_drawnFilterGeneration = view->Moves();
             }
             Apply(*view, *multiSelect);
         }
@@ -694,11 +775,12 @@ public:
         const bool measured = m_rowFontSize == fontSize;
         const float rowHeight =
             measured ? m_rowHeight : ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2;
-        const bool huge = (measured && size * rowHeight > 8388608.0f) || ImGui::GetScrollY() > 4194304.0f;
-        clipper.Begin(size, huge ? rowHeight : -1.0f);
+        const Lines lines(*view); // rows, and the lines of groups between them
+        const bool huge = (measured && lines.count() * rowHeight > 8388608.0f) || ImGui::GetScrollY() > 4194304.0f;
+        clipper.Begin(lines.count(), huge ? rowHeight : -1.0f);
         // the shift-click anchor has to stay submitted when scrolled out of view
         if (multiSelect && multiSelect->RangeSrcItem >= 0 && multiSelect->RangeSrcItem < size) {
-            clipper.IncludeItemByIndex(static_cast<int>(multiSelect->RangeSrcItem));
+            clipper.IncludeItemByIndex(lines.Of(static_cast<int>(multiSelect->RangeSrcItem)));
         }
         // another page: its top, and nothing selected on a page no longer shown
         if (paged && view->answered != m_drawnAnswered) {
@@ -707,21 +789,27 @@ public:
             ImGui::SetScrollY(0.0f);
         }
         if (scrollToRow >= 0 && scrollToRow < size) {
-            clipper.IncludeItemsByIndex(scrollToRow, scrollToRow + 1);
-            ImGui::SetScrollY(scrollToRow * ImGui::GetTextLineHeightWithSpacing());
+            const int line = lines.Of(scrollToRow);
+            clipper.IncludeItemsByIndex(line, line + 1);
+            ImGui::SetScrollY(line * ImGui::GetTextLineHeightWithSpacing());
             scrollToRow = -1;
         }
         // and so does the cell the keyboard just moved to
         if (cellMode && m_scrollToCursor && m_cursor.row >= 0 && m_cursor.row < size) {
-            clipper.IncludeItemByIndex(m_cursor.row);
+            clipper.IncludeItemByIndex(lines.Of(m_cursor.row));
         }
         // and the row being edited, or its editor would lose the keyboard
         if (m_editor.Active() && m_editRow >= 0 && m_editRow < size) {
-            clipper.IncludeItemByIndex(m_editRow);
+            clipper.IncludeItemByIndex(lines.Of(m_editRow));
         }
         while (clipper.Step()) {
-            for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; ++idx) {
-                RenderRow(*view, idx, columnCount);
+            int above = lines.HeadersBefore(clipper.DisplayStart);
+            for (int line = clipper.DisplayStart; line < clipper.DisplayEnd; ++line) {
+                if (above < lines.headers && lines.Header(above) == line) {
+                    GroupLine(*view, above++, columnCount);
+                } else {
+                    RenderRow(*view, line - above, columnCount);
+                }
             }
         }
         if (!huge && clipper.ItemsHeight > 0.0f) {
@@ -802,7 +890,7 @@ private:
             m_totalsWanted = {view, std::move(wanted)};
         }
         const auto job = [this] { AddUp(); };
-        if (view->size() <= static_cast<int>(Resorter::kInlineRows) && !m_totalsWorker.Busy()) {
+        if (view->total() <= static_cast<int>(Resorter::kInlineRows) && !m_totalsWorker.Busy()) {
             job();
         } else {
             m_totalsWorker.Request(job);
@@ -816,7 +904,8 @@ private:
             wanted = m_totalsWanted;
         }
         std::map<int, Tally> result;
-        const GridView& view = *wanted.view;
+        std::map<int, std::vector<Tally>> grouped;
+        const GridView view = wanted.view->Whole();
         std::string scratch;
         Guarded([&] {
             for (const int col : wanted.columns) {
@@ -825,10 +914,22 @@ private:
                     const int row = view.Row(view.Position(idx));
                     if (!view.source->IsNull(row, col)) tally.Add(view.source->Value(row, col, scratch));
                 }
+                if (!view.groups || !view.source) continue;
+                std::vector<Tally>& each = grouped[col];
+                each.resize(view.groups->size());
+                for (std::size_t g = 0; g < each.size(); ++g) {
+                    const RowGroup& group = (*view.groups)[g];
+                    for (int i = group.start; i < group.start + group.count; ++i) {
+                        const int row = view.Row((*view.all)[i]);
+                        if (!view.source->IsNull(row, col)) each[g].Add(view.source->Value(row, col, scratch));
+                    }
+                }
             }
         });
         std::lock_guard<std::mutex> lock(m_totalsMutex);
         m_totals = std::move(result);
+        m_groupTotals = std::move(grouped);
+        m_groupTotalsOf = view.groups;
     }
 
     // empty until worked out; the last figure stays up while a new one is on its way
@@ -1763,18 +1864,151 @@ private:
         }
     }
 
-    // an entry under ImGui's own in the header's menu
-    void PinMenu(int columnCount) {
+    // entries under ImGui's own in the header's menu
+    void HeaderMenu(int columnCount) {
         ImGuiTable* table = ImGui::GetCurrentTable();
-        if (!(table->Flags & ImGuiTableFlags_ScrollX) || !table->IsContextPopupOpen) return;
+        if (!table->IsContextPopupOpen) return;
+        const bool pins = pinMenu && (table->Flags & ImGuiTableFlags_ScrollX);
+        const bool groups = grouping && !hooks.query;
         const int column = table->ContextPopupColumn - m_offset;
-        if (column < 0 || column >= columnCount || !ImGui::TableBeginContextMenuPopup(table)) return;
-        const bool pinned = Pinned(column);
-        // with every column pinned there would be nothing left to scroll
-        const bool room = pinned || std::count(m_pinned.begin(), m_pinned.end(), false) > 1;
+        if ((!pins && !groups) || column < 0 || column >= columnCount || !ImGui::TableBeginContextMenuPopup(table)) return;
         ImGui::Separator();
-        if (ImGui::MenuItem(pinned ? "Unpin column" : "Pin column", nullptr, false, room)) PinColumn(column, !pinned);
+        if (groups) {
+            const int by = GroupedBy();
+            if (ImGui::MenuItem(by == column ? "Stop grouping" : "Group by this column")) {
+                GroupBy(by == column ? -1 : column);
+            }
+            if (by >= 0) {
+                if (ImGui::MenuItem("Expand all groups")) CollapseGroups(false);
+                if (ImGui::MenuItem("Collapse all groups")) CollapseGroups(true);
+            }
+        }
+        if (pins) {
+            const bool pinned = Pinned(column);
+            // with every column pinned there would be nothing left to scroll
+            const bool room = pinned || std::count(m_pinned.begin(), m_pinned.end(), false) > 1;
+            if (ImGui::MenuItem(pinned ? "Unpin column" : "Pin column", nullptr, false, room)) PinColumn(column, !pinned);
+        }
         ImGui::EndPopup();
+    }
+
+    // ---- row groups ----
+
+    // the table's lines: the rows, by display index, and a line over each group. rows
+    // not yet in the data have one of their own after the last
+    struct Lines {
+        const GridView& view;
+        int groups = 0, headers = 0, rows = 0;
+
+        explicit Lines(const GridView& of) : view(of), rows(of.size()) {
+            if (!view.groups) return;
+            groups = static_cast<int>(view.groups->size());
+            headers = groups + (view.added > 0 ? 1 : 0);
+        }
+        int count() const { return rows + headers; }
+        int First(int header) const {
+            return header < groups ? (*view.groups)[header].first : rows - view.added;
+        }
+        int Header(int header) const { return First(header) + header; } // its line
+        // headers on lines before this one
+        int HeadersBefore(int line) const {
+            int low = 0, high = headers;
+            while (low < high) {
+                const int middle = (low + high) / 2;
+                if (Header(middle) < line) low = middle + 1;
+                else high = middle;
+            }
+            return low;
+        }
+        // the line of a row
+        int Of(int row) const {
+            int low = 0, high = headers;
+            while (low < high) {
+                const int middle = (low + high) / 2;
+                if (First(middle) <= row) low = middle + 1;
+                else high = middle;
+            }
+            return row + low;
+        }
+    };
+
+    // a group's line: what it is of and how many, then its totals under their columns.
+    // those of columns the words cover are added to the words. a click folds it
+    void GroupLine(const GridView& view, int header, int columnCount) {
+        const bool isNew = !view.groups || header >= static_cast<int>(view.groups->size());
+        const RowGroup* group = isNew ? nullptr : &(*view.groups)[header];
+        ImGui::TableNextRow();
+        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, ImGui::GetColorU32(ImGuiCol_TableHeaderBg, 0.6f));
+        const ImGuiTable* table = ImGui::GetCurrentTable();
+        const float height = ImGui::GetTextLineHeight();
+
+        std::string words = "New rows";
+        if (group && view.groupBy >= 0 && view.groupBy < columnCount) {
+            words = columns[view.groupBy].header + ": ";
+            words += group->null ? std::string_view("NULL") : CellLine(group->value);
+            words += " (" + std::to_string(group->count) + ")";
+        }
+
+        float top = 0.0f, left = 0.0f, end = 0.0f;
+        bool placed = false;
+        std::vector<std::pair<int, std::string>> under; // totals drawn in their own column
+        for (int order = 0; order < table->ColumnsCount; ++order) {
+            const int index = table->DisplayOrderToIndex[order];
+            const int column = index - m_offset;
+            if (column < 0 || column >= columnCount || !table->Columns[index].IsEnabled) continue;
+            const ImGuiTableColumn& bounds = table->Columns[index];
+            if (!placed) {
+                placed = true;
+                ImGui::TableSetColumnIndex(index);
+                top = ImGui::GetCursorScreenPos().y;
+                ImGui::Dummy(ImVec2(0.0f, height)); // as high as a row, which the clipper counts on
+                // words stay in view when the columns scroll sideways
+                left = std::max(bounds.WorkMinX, table->InnerClipRect.Min.x + ImGui::GetStyle().CellPadding.x);
+                end = left + height + ImGui::CalcTextSize(words.c_str()).x;
+            }
+            if (!group || columns[column].total == Total::None) continue;
+            std::string total = GroupTotalText(header, column);
+            if (total.empty()) continue;
+            if (bounds.WorkMinX > end + height) {
+                under.emplace_back(index, std::move(total));
+            } else {
+                words += "   " + columns[column].header + " " + total;
+                end = left + height + ImGui::CalcTextSize(words.c_str()).x;
+            }
+        }
+        if (!placed) return;
+
+        const float right = under.empty() ? table->InnerClipRect.Max.x
+                                          : table->Columns[under.front().first].WorkMinX - ImGui::GetStyle().CellPadding.x;
+        ImGui::TablePushBackgroundChannel(); // across the columns, not clipped to one
+        const float padding = ImGui::GetStyle().CellPadding.y;
+        const ImRect line(table->InnerClipRect.Min.x, top - padding, table->InnerClipRect.Max.x, top + height + padding);
+        // a scope of their own: a bare number is the ID of a header cell with no label
+        ImGui::PushID("group line");
+        const ImGuiID id = ImGui::GetID(isNew ? -1 : header);
+        ImGui::PopID();
+        ImGui::PushClipRect(line.Min, line.Max, true);
+        bool hovered = false, held = false;
+        if (group && ImGui::ItemAdd(line, id, nullptr, ImGuiItemFlags_NoNav) &&
+            ImGui::ButtonBehavior(line, id, &hovered, &held, ImGuiButtonFlags_PressedOnClick)) {
+            ToggleGroup(group->value, group->null);
+        }
+        if (hovered || held) m_cellClicked = true; // not a press on empty space
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+        if (group) {
+            ImGui::RenderArrow(draw, {left, top}, ink, group->collapsed ? ImGuiDir_Right : ImGuiDir_Down, 0.7f);
+        }
+        draw->PushClipRect({left, line.Min.y}, {std::max(left, right), line.Max.y}, true);
+        draw->AddText({left + height, top}, ink, words.c_str());
+        draw->PopClipRect();
+        ImGui::PopClipRect();
+        ImGui::TablePopBackgroundChannel();
+
+        for (const auto& [index, total] : under) {
+            if (ImGui::TableSetColumnIndex(index)) ImGui::TextUnformatted(total.c_str());
+        }
+        ImGui::TableSetColumnIndex(under.empty() ? table->DisplayOrderToIndex[table->ColumnsCount - 1] : under.back().first);
     }
 
     // ---- saved views ----
@@ -1857,6 +2091,7 @@ private:
         }
         std::lock_guard<std::mutex> lock(m_stateMutex);
         view.text = m_filter;
+        if (m_groupBy >= 0 && m_groupBy < static_cast<int>(columns.size())) view.groupBy = columns[m_groupBy].header;
         for (const ValueFilter& filter : m_values) {
             if (filter.column >= 0 && filter.column < static_cast<int>(columns.size())) {
                 view.filters.push_back({columns[filter.column].header, filter});
@@ -1937,6 +2172,14 @@ private:
                 ++m_filterGeneration;
                 changed = true;
             }
+            const int by = grouping && !hooks.query && !view.groupBy.empty() ? find(view.groupBy, nullptr) : -1;
+            if (by != m_groupBy) {
+                m_groupBy = by;
+                m_allCollapsed = false;
+                m_folded.clear();
+                ++m_groupGeneration;
+                changed = true;
+            }
             if (sorts != m_sorts) {
                 m_sorts = std::move(sorts);
                 ++m_sortGeneration;
@@ -1948,8 +2191,14 @@ private:
 
     void FilterChips(const char* tableId) {
         const std::vector<ValueFilter> values = ValueFilters();
-        if (values.empty()) return;
+        const int by = GroupedBy();
+        if (values.empty() && (by < 0 || by >= static_cast<int>(columns.size()))) return;
         ImGui::PushID(tableId);
+        if (by >= 0 && by < static_cast<int>(columns.size())) {
+            const std::string label = "Grouped by " + columns[by].header + "  x##group";
+            if (ImGui::SmallButton(label.c_str())) GroupBy(-1);
+            if (!values.empty()) ImGui::SameLine();
+        }
         for (std::size_t i = 0; i < values.size(); ++i) {
             const ValueFilter& filter = values[i];
             std::string label = filter.column < static_cast<int>(columns.size()) ? columns[filter.column].header : "?";
@@ -2174,12 +2423,12 @@ private:
     // carry the block over to a view other than the one it was made in
     void Follow(const GridView& view) {
         const bool sameOrder =
-            view.sortGeneration == m_rangeSortGeneration && view.filterGeneration == m_rangeFilterGeneration;
+            view.sortGeneration == m_rangeSortGeneration && view.Moves() == m_rangeFilterGeneration;
         const auto stays = [&](const Cell& cell) {
             return cell.row < view.size() && IdAt(view, cell.row) == cell.id;
         };
         m_rangeSortGeneration = view.sortGeneration;
-        m_rangeFilterGeneration = view.filterGeneration;
+        m_rangeFilterGeneration = view.Moves();
         m_dragging = false;
         m_filling = false; // the rows it was dragged over have moved
         if (sameOrder && stays(m_anchor) && stays(m_cursor)) {
@@ -2218,7 +2467,7 @@ private:
         }
         if (HasRange() && m_rangeSource != view.source.get()) {
             Follow(view);
-        } else if (HasRange() && (view.sortGeneration != m_rangeSortGeneration || view.filterGeneration != m_rangeFilterGeneration)) {
+        } else if (HasRange() && (view.sortGeneration != m_rangeSortGeneration || view.Moves() != m_rangeFilterGeneration)) {
             Follow(view);
         }
         m_rangeSource = view.source.get();
@@ -2230,7 +2479,7 @@ private:
         m_cursor = {idx, column, IdAt(view, idx)};
         if (!extend || m_anchor.row < 0) m_anchor = m_cursor;
         m_rangeSortGeneration = view.sortGeneration;
-        m_rangeFilterGeneration = view.filterGeneration;
+        m_rangeFilterGeneration = view.Moves();
         m_rangeChanged = true;
     }
 
@@ -3092,10 +3341,104 @@ private:
         return true;
     }
 
+    // the groups of view.groupBy, in that column's order, and view.all: the rows of
+    // each together, in the order they had
+    static std::shared_ptr<std::vector<RowGroup>> GroupRows(GridView& view, const std::vector<GridSort>& sorts) {
+        struct Hash {
+            using is_transparent = void;
+            std::size_t operator()(std::string_view text) const { return std::hash<std::string_view>{}(text); }
+        };
+        const GridSource& source = *view.source;
+        const int column = view.groupBy;
+        const int rows = view.matched ? static_cast<int>(view.matched->size()) : view.rows();
+        std::unordered_map<std::string, int, Hash, std::equal_to<>> found;
+        std::vector<RowGroup> groups;
+        std::vector<int> sample, groupOf(rows); // a source row of each, and each row's
+        int nulls = -1;
+        std::string scratch;
+        for (int i = 0; i < rows; ++i) {
+            const int row = view.Row(view.matched ? (*view.matched)[i] : i);
+            int group = -1;
+            if (source.IsNull(row, column)) {
+                if (nulls < 0) {
+                    nulls = static_cast<int>(groups.size());
+                    groups.push_back({{}, true});
+                    sample.push_back(row);
+                }
+                group = nulls;
+            } else {
+                const std::string_view value = source.Value(row, column, scratch);
+                const auto it = found.find(value);
+                if (it != found.end()) {
+                    group = it->second;
+                } else {
+                    group = static_cast<int>(groups.size());
+                    found.emplace(value, group);
+                    groups.push_back({std::string(value)});
+                    sample.push_back(row);
+                }
+            }
+            ++groups[group].count;
+            groupOf[i] = group;
+        }
+
+        GridSort sort{column, true};
+        for (const GridSort& s : sorts) {
+            if (s.column == column) sort.ascending = s.ascending;
+        }
+        std::vector<int> by(groups.size()), place(groups.size());
+        std::iota(by.begin(), by.end(), 0);
+        const auto less = source.Less(&sort, 1);
+        std::stable_sort(by.begin(), by.end(), [&](int a, int b) {
+            if (less) return less(sample[a], sample[b]);
+            const RowGroup& x = groups[sort.ascending ? a : b];
+            const RowGroup& y = groups[sort.ascending ? b : a];
+            return x.null != y.null ? x.null : x.value < y.value;
+        });
+
+        auto ordered = std::make_shared<std::vector<RowGroup>>();
+        ordered->reserve(groups.size());
+        int start = 0;
+        for (std::size_t i = 0; i < by.size(); ++i) {
+            RowGroup& group = groups[by[i]];
+            group.start = start;
+            start += group.count;
+            place[by[i]] = group.start;
+            ordered->push_back(std::move(group));
+        }
+        auto all = std::make_shared<std::vector<int>>(rows);
+        for (int i = 0; i < rows; ++i) (*all)[place[groupOf[i]]++] = view.matched ? (*view.matched)[i] : i;
+        view.all = std::move(all);
+        return ordered;
+    }
+
+    // view.shown: view.all without the collapsed groups
+    static void Fold(GridView& view, std::vector<RowGroup>& groups,
+                     const std::set<std::pair<bool, std::string>>& folded, bool allCollapsed) {
+        bool any = false;
+        for (RowGroup& group : groups) {
+            group.collapsed = allCollapsed != folded.contains({group.null, group.value});
+            any = any || group.collapsed;
+        }
+        std::shared_ptr<std::vector<int>> shown;
+        if (any) shown = std::make_shared<std::vector<int>>();
+        for (RowGroup& group : groups) {
+            group.first = any ? static_cast<int>(shown->size()) : group.start;
+            if (any && !group.collapsed) {
+                shown->insert(shown->end(), view.all->begin() + group.start,
+                              view.all->begin() + group.start + group.count);
+            }
+        }
+        if (any) view.shown = std::move(shown);
+        else view.shown = view.all;
+    }
+
     // call with m_buildMutex held, so an older view cannot land last
     void Build() {
         auto next = std::make_shared<GridView>();
         std::vector<GridSort> sorts;
+        std::set<std::pair<bool, std::string>> folded;
+        bool allCollapsed = false;
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             next->source = m_source;
@@ -3105,7 +3448,11 @@ private:
             next->values = m_values;
             next->filterGeneration = m_filterGeneration;
             next->sortGeneration = m_sortGeneration;
+            next->groupBy = m_groupBy;
+            next->groupGeneration = m_groupGeneration;
             sorts = m_sorts;
+            folded = m_folded;
+            allCollapsed = m_allCollapsed;
         }
         const std::shared_ptr<const GridView> previous = View();
         const bool sameOrder =
@@ -3126,7 +3473,7 @@ private:
 
         if (!served && next->source && (!next->filter.empty() || !next->values.empty())) {
             if (sameOrder && previous->filterGeneration == next->filterGeneration) {
-                next->shown = previous->shown;
+                next->matched = previous->matched;
             } else {
                 Guarded([&] {
                     auto shown = std::make_shared<std::vector<int>>();
@@ -3138,9 +3485,26 @@ private:
                             shown->push_back(position);
                         }
                     }
-                    next->shown = std::move(shown);
+                    next->matched = std::move(shown);
                 });
             }
+        }
+        next->shown = next->matched;
+
+        if (!served && next->source && next->groupBy >= 0) {
+            Guarded([&] {
+                std::shared_ptr<std::vector<RowGroup>> groups;
+                // a fold alone leaves the rows where they are
+                if (sameOrder && previous->filterGeneration == next->filterGeneration && previous->groups &&
+                    previous->groupBy == next->groupBy) {
+                    next->all = previous->all;
+                    groups = std::make_shared<std::vector<RowGroup>>(*previous->groups);
+                } else {
+                    groups = GroupRows(*next, sorts);
+                }
+                Fold(*next, *groups, folded, allCollapsed);
+                next->groups = std::move(groups);
+            });
         }
 
         std::shared_ptr<const GridView> published = std::move(next);
@@ -3178,6 +3542,10 @@ private:
     std::shared_ptr<const GridSource> m_source;
     std::string m_filter;
     std::vector<ValueFilter> m_values;
+    int m_groupBy = -1;
+    bool m_allCollapsed = false;
+    std::set<std::pair<bool, std::string>> m_folded; // the other way than the rest: NULL?, value
+    std::uint64_t m_groupGeneration = 0;
     std::uint64_t m_filterGeneration = 0;
     std::vector<GridSort> m_sorts;
     std::uint64_t m_sortGeneration = 0;
@@ -3252,6 +3620,8 @@ private:
     mutable std::mutex m_totalsMutex;
     TotalsWanted m_totalsWanted;
     std::map<int, Tally> m_totals;
+    std::map<int, std::vector<Tally>> m_groupTotals; // by column, then group
+    std::shared_ptr<const std::vector<RowGroup>> m_groupTotalsOf;
 
     std::unordered_map<std::pair<std::uint64_t, int>, Seen, CellHash> m_seen;
     std::shared_ptr<const GridSource> m_flashSource;

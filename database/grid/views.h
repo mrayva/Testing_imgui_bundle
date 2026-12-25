@@ -35,6 +35,7 @@ struct SavedView {
 
     std::string name;
     std::string text; // of the filter field
+    std::string groupBy; // the column rows are grouped by, if any
     std::vector<Column> columns; // left to right
     std::vector<Filter> filters;
     std::vector<Sort> sorts; // first one first
@@ -88,6 +89,11 @@ inline std::string WriteViews(const std::vector<SavedView>& views) {
         out += "\ntext";
         Field(out, view.text);
         out += '\n';
+        if (!view.groupBy.empty()) {
+            out += "groupby";
+            Field(out, view.groupBy);
+            out += '\n';
+        }
         for (const SavedView::Column& column : view.columns) {
             out += "column";
             Field(out, column.name);
@@ -141,6 +147,8 @@ inline std::vector<SavedView> ReadViews(std::string_view text) {
             continue;
         } else if (f[0] == "text" && f.size() == 2) {
             views.back().text = f[1];
+        } else if (f[0] == "groupby" && f.size() == 2) {
+            views.back().groupBy = f[1];
         } else if (f[0] == "column" && (f.size() == 5 || f.size() == 6)) { // views from before pinning have 5
             SavedView::Column column{f[1]};
             int total = 0;
