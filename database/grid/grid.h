@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "imgui.h"
@@ -65,6 +66,7 @@ struct GridColors {
     ImU32 warning;            // why a change did not happen
     ImU32 link;               // linked values and their header marks
     ImU32 changed, added, removed; // behind what is waiting to be saved
+    ImU32 flash;                   // behind a value that just changed, fading out
 
     // from the style as it is now, light or dark
     static GridColors FromStyle() {
@@ -79,7 +81,8 @@ struct GridColors {
                 ImGui::GetColorU32(ImGuiCol_TextLink),
                 IM_COL32(230, 180, 40, 70),
                 IM_COL32(60, 190, 90, 60),
-                IM_COL32(220, 70, 60, 80)};
+                IM_COL32(220, 70, 60, 80),
+                IM_COL32(40, 170, 230, 150)};
     }
 };
 
@@ -191,6 +194,10 @@ public:
     bool addRows = true;        // with hooks.save: rows can be added and duplicated
     bool deleteRows = true;     // and marked for deletion
     bool rowNumbers = false;    // a frozen first column; clicking a number selects the row
+    // light up a cell on screen when new data brings it another value. needs a RowId
+    // that stays with a row
+    bool flashChanges = false;
+    float flashSeconds = 1.5f;
     int frozenColumns = 0;
     int frozenRows = 1;
     int scrollToRow = -1; // display index, on the next Render()
@@ -509,6 +516,7 @@ public:
             size = view->size();
         }
         m_base = base->source.get();
+        if (flashChanges) BeginFlashes(base->source);
         if (!m_notice.empty()) {
             ImGui::PushID(tableId);
             if (ImGui::SmallButton("x##notice")) m_notice.clear();
@@ -1044,6 +1052,65 @@ private:
         ImGui::EndChild();
     }
 
+    // ---- flashing ----
+
+    // what a cell held when last drawn
+    struct Seen {
+        std::size_t hash = 0;
+        std::uint64_t data = 0;  // the data set it was read from
+        std::uint64_t frame = 0; // when last on screen
+        double changed = -1.0e9;
+    };
+    struct CellHash {
+        std::size_t operator()(const std::pair<std::uint64_t, int>& cell) const {
+            return std::hash<std::uint64_t>()(cell.first * 1099511628211ull + static_cast<std::uint64_t>(cell.second));
+        }
+    };
+
+    void BeginFlashes(const std::shared_ptr<const GridSource>& data) {
+        ++m_flashFrame;
+        if (data != m_flashSource) {
+            m_flashSource = data; // held, or a new one could turn up at its address
+            ++m_flashData;
+        }
+        m_now = ImGui::GetTime();
+        // forget what has not been on screen for a while
+        if (m_flashFrame % 600 == 0) {
+            std::erase_if(m_seen, [this](const auto& entry) { return entry.second.frame + 1 < m_flashFrame; });
+        }
+    }
+
+    // the row being drawn: some are submitted off screen, to measure them or keep an anchor
+    static bool OnScreen() {
+        const float top = ImGui::GetCursorScreenPos().y;
+        const ImRect& clip = ImGui::GetCurrentTable()->InnerClipRect;
+        return top + ImGui::GetTextLineHeight() > clip.Min.y && top < clip.Max.y;
+    }
+
+    // the colour for a cell of the data, or 0. only cells on screen are followed, so the
+    // cost does not grow with the table, and one scrolled back to does not flash for
+    // what happened while it was away
+    ImU32 Flash(int row, int column) {
+        auto [it, first] = m_seen.try_emplace({m_base->RowId(row), column});
+        Seen& seen = it->second;
+        const bool watched = !first && seen.frame + 1 >= m_flashFrame;
+        if (!watched || seen.data != m_flashData) {
+            const std::size_t hash =
+                m_base->IsNull(row, column)
+                    ? 1
+                    : std::hash<std::string_view>()(m_base->Value(row, column, m_scratch)) * 2;
+            if (watched && hash != seen.hash) seen.changed = m_now;
+            if (!watched) seen.changed = -1.0e9;
+            seen.hash = hash;
+            seen.data = m_flashData;
+        }
+        seen.frame = m_flashFrame;
+        const double left = 1.0 - (m_now - seen.changed) / std::max(flashSeconds, 0.01f);
+        if (left <= 0.0) return 0;
+        const ImU32 alpha = static_cast<ImU32>(((m_colors.flash & IM_COL32_A_MASK) >> IM_COL32_A_SHIFT) * left);
+        return (m_colors.flash & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
+    }
+
     // the data's view with the waiting changes over it
     std::shared_ptr<const GridView> Shown(const std::shared_ptr<const GridView>& base) {
         if (m_changes.Empty() || !base->source) return base;
@@ -1278,6 +1345,11 @@ private:
                 background = stale ? m_colors.conflict : m_colors.changed;
             } else if (hooks.cellColor && !isNew && !removed) {
                 background = hooks.cellColor(*m_base, row, position, col);
+            }
+            if (flashChanges && !isNew && OnScreen()) {
+                if (const ImU32 flash = Flash(row, col)) {
+                    background = background ? ImAlphaBlendColors(background, flash) : flash;
+                }
             }
             if (background) {
                 ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, background);
@@ -2699,6 +2771,10 @@ private:
     TotalsWanted m_totalsWanted;
     std::map<int, Tally> m_totals;
 
+    std::unordered_map<std::pair<std::uint64_t, int>, Seen, CellHash> m_seen;
+    std::shared_ptr<const GridSource> m_flashSource;
+    std::uint64_t m_flashData = 0, m_flashFrame = 0;
+    double m_now = 0.0;
     static constexpr std::size_t kPickValues = 1000; // a longer list is no way to choose
     int m_openFilter = -1;                           // column whose filter was asked for
     FilterDraft m_filtering;

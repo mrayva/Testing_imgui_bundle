@@ -832,6 +832,7 @@ int main(int, char**) {
     g_asyncTable->AddColumn("Has Fun", 100.0f);
     g_asyncTable->EnableFilter(true);
     g_asyncTable->EnableCellSelection(true);
+    g_asyncTable->FlashChanges();
     g_asyncTable->ShowRowNumbers(true);
 
     // Set refresh callback (Uses sqlpp23 directly with type erasure!)
@@ -914,6 +915,7 @@ int main(int, char**) {
     }
     g_multiIndexTable = std::make_unique<db::AsyncTableWidget>();
     db::FooMultiIndexTableModel::ConfigureAsyncTableColumns(*g_multiIndexTable);
+    g_multiIndexTable->FlashChanges();
     SyncMultiIndexQueryFromUi();
     g_multiIndexTable->SetRefreshCallback([](auto& rows) {
         if (g_multiIndexModel) {
@@ -931,6 +933,7 @@ int main(int, char**) {
     g_flexbufferTable->AddColumn("price", "Price", 100.0f);
     g_flexbufferTable->EnableFilter(true);
     g_flexbufferTable->EnableCellSelection(true);
+    g_flexbufferTable->FlashChanges();
     g_flexbufferTable->ShowRowNumbers(true);
 #ifdef KITCHEN_SINK_WITH_NATS_ASIO
     g_natsAsioFlexbuffer = std::make_unique<db::NatsAsioFlexbufferTransport>(*g_flexbufferTable);
