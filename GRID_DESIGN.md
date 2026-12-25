@@ -274,6 +274,9 @@ clipper relies on that) and a huge value costs no more than a short one. Hoverin
 was cut, or is over 50 bytes, shows more of it: up to 30 lines or 4000 bytes. Copy, filter and
 edit use the whole value. Columns drawn by a custom renderer are that renderer's business.
 
+A column icon (`SetColumnIcon`, or `SetColumnIcons` for one by row) taller than a line of text is
+scaled down to it, keeping its shape.
+
 ## Boolean columns and the value inspector
 
 After DearSQL's table and its value panel.
