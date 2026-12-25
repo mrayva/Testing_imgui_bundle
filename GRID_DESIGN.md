@@ -381,6 +381,15 @@ with the frozen count, as ImGui's queued reorder will not cross the frozen edge.
 cross it either; ImGui's "Reset order" can, and then whatever is leftmost is pinned. ImGui's ini
 file keeps the order but not the count, so after a restart pins come back with a saved view.
 
+## Grouped headers
+
+Columns beside each other with the same `group` share a label in a row above the header. ImGui has
+no column spanning, and labels drawn inside the table would be crossed by its column borders, so
+the row is a strip just above the table, drawn from where the columns were laid out that frame, as
+the totals footer is below it. A group split by dragging a column into it gets a label each side,
+as does one that reaches across the pinned edge. A label stays centred on what is on screen of its
+columns. One level only.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
