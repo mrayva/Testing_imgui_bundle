@@ -479,6 +479,9 @@ public:
     // the header's menu chooses the column, or GroupBy() here; -1 for none
     void EnableGrouping(bool on = true) { m_grid.grouping = on; }
     void GroupBy(int column) { m_grid.GroupBy(column); }
+    // rows under their parents, by the columns holding each row's id and its
+    // parent's; `column` is indented and folds. -1 for none
+    void ShowTree(int id, int parent, int column) { m_grid.ShowTree(id, parent, column); }
     // as the header menu's Pin column. needs EnableHorizontalScroll() to hold it
     void PinColumn(int column, bool pinned = true) { m_grid.PinColumn(column, pinned); }
 

@@ -403,6 +403,19 @@ queries. Folding follows the value, so it stays when new data arrives. Saved vie
 Grouping is done on the worker: 1M rows took under 40 ms, and an ungrouped or grouped grid draws
 at the same cost.
 
+## Tree rows
+
+`ShowTree(id, parent, column)` puts each row under the row whose id its parent column holds, and
+indents `column`, with an arrow that folds what is under a row. A row with no parent, or one that
+is not there, is a root; rows whose parents go round in a circle are still shown, once each.
+Sorting is among siblings. A filter keeps what its matches are under, unfolds everything while it
+lasts, and counts and totals only the matches. Otherwise totals and CSV take every row, folded or
+not. Every line is a row, so selection, keys, fill and copy are as in a flat grid. A tree takes
+the place of grouping and is not for server queries. Rows are not moved by changes not yet saved.
+Saved views do not keep folds.
+
+The tree is built on the worker: 1M rows took about 0.4 s, and it draws at the cost of a flat grid.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far
