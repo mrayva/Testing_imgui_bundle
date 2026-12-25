@@ -364,12 +364,22 @@ and asks above 100 cells without.
 ## Saved views
 
 With `savedViews` set, a Views button keeps the grid's arrangement under a name: the filter text,
-column filters, sorts, column order, widths, hidden columns and totals. Columns are told by their
+column filters, sorts, column order, widths, hidden and pinned columns and totals. Columns are told by their
 header, so a view survives columns being added or removed. Saving and applying are done at the next
 render, between the column setup and the layout, the only place ImGui lets them be read and set.
 The owner keeps the views as text (`WriteViews`, `ReadViews`, `hooks.viewsChanged`). The demo's
 linked tables write `orders.views` and `customers.views`; the web build keeps them until the page
 goes. ImGui's own ini file already remembers the last layout; filters come back only with a view.
+
+## Pinned columns
+
+The pinned columns are the leftmost `frozenColumns`, which stay put while the rest scroll
+sideways, so only a table with `ImGuiTableFlags_ScrollX` offers it. "Pin column" and "Unpin
+column" are added under ImGui's own entries in the header's menu; a column pinned goes after the
+ones already there, and one column is always left to scroll. The move is made at the next render
+with the frozen count, as ImGui's queued reorder will not cross the frozen edge. Dragging cannot
+cross it either; ImGui's "Reset order" can, and then whatever is leftmost is pinned. ImGui's ini
+file keeps the order but not the count, so after a restart pins come back with a saved view.
 
 ## To decide
 

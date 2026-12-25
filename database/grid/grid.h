@@ -205,7 +205,11 @@ public:
     // that stays with a row
     bool flashChanges = false;
     float flashSeconds = 1.5f;
+    // the leftmost columns, which stay put when the rest scroll sideways
+    // (ImGuiTableFlags_ScrollX). with pinMenu the header's menu moves a column in
+    // among them or out again
     int frozenColumns = 0;
+    bool pinMenu = true;
     int frozenRows = 1;
     int scrollToRow = -1; // display index, on the next Render()
     std::optional<GridColors> colors; // unset: from ImGui's style
@@ -432,6 +436,13 @@ public:
         if (std::erase_if(m_views, [&](const SavedView& view) { return view.name == name; })) ViewsChanged();
     }
 
+    // as the header's menu does, on the next Render(). a column pinned goes after the
+    // ones already there. UI thread
+    void PinColumn(int column, bool pinned = true) { m_toPin = {column, pinned}; }
+    bool Pinned(int column) const {
+        return column >= 0 && column < static_cast<int>(m_pinned.size()) && m_pinned[column];
+    }
+
     // what hooks.save would be given. UI thread
     const ChangeLog& Changes() const { return m_changes; }
     bool Saving() const { return m_saving != nullptr; } // until a Render() after done
@@ -577,7 +588,13 @@ public:
         for (int col = 0; col < columnCount; ++col) {
             ImGui::TableSetupColumn(columns[col].header.c_str(), columns[col].flags, columns[col].width);
         }
-        if (m_viewToApply || m_viewToSave) ArrangeViews(columnCount); // before the layout
+        // row numbers switched on after the first draw land at the far end
+        if (rowNumbers) {
+            ImGuiTable* table = ImGui::GetCurrentTable();
+            if (!table->IsInitializing && table->Columns[0].DisplayOrder != 0) ImGui::TableSetColumnDisplayOrder(table, 0, 0);
+        }
+        if (m_toPin) Pin(columnCount); // both before the layout
+        if (m_viewToApply || m_viewToSave) ArrangeViews(columnCount);
         ImGui::TableSetupScrollFreeze(frozenColumns + m_offset, frozenRows);
         ImGui::TableHeadersRow();
         for (int col = 0; col < columnCount; ++col) {
@@ -590,15 +607,17 @@ public:
             ImGui::Dummy(ImVec2(std::max(ImGui::CalcTextSize(widest).x, 20.0f), 0.0f));
         }
         ReadSortClicks();
+        ReadPins(columnCount);
+        if (pinMenu) PinMenu(columnCount);
 
         const bool popupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         ReadMouse(popupOpen);
         m_exportColumns.clear();
         {
             const ImGuiTable* table = ImGui::GetCurrentTable();
-            for (int order = m_offset; order < columnCount + m_offset; ++order) {
+            for (int order = 0; order < columnCount + m_offset; ++order) {
                 const int column = table->DisplayOrderToIndex[order];
-                if (table->Columns[column].IsEnabled) m_exportColumns.push_back(column - m_offset);
+                if (column >= m_offset && table->Columns[column].IsEnabled) m_exportColumns.push_back(column - m_offset);
             }
         }
         const bool rowSelection = selectionEnabled && !cellSelection;
@@ -1643,6 +1662,45 @@ private:
         if (ImGui::MenuItem("Copy all as CSV")) ImGui::SetClipboardText(Csv().c_str());
     }
 
+    // ---- pinned columns ----
+
+    void Pin(int columnCount) {
+        ImGuiTable* table = ImGui::GetCurrentTable();
+        if (table->IsInitializing) return; // its defaults would go over the move
+        const auto [column, pinned] = *m_toPin;
+        m_toPin.reset();
+        if (column < 0 || column >= columnCount) return;
+        const int count = std::clamp(frozenColumns, 0, columnCount);
+        const int place = table->Columns[column + m_offset].DisplayOrder - m_offset;
+        if ((place < count) == pinned) return;
+        // to the edge of the pinned ones, which then moves past it
+        ImGui::TableSetColumnDisplayOrder(table, column + m_offset, m_offset + (pinned ? count : count - 1));
+        frozenColumns = count + (pinned ? 1 : -1);
+    }
+
+    // which columns are pinned as laid out now: the order can be dragged and reset
+    void ReadPins(int columnCount) {
+        const ImGuiTable* table = ImGui::GetCurrentTable();
+        m_pinned.resize(columnCount);
+        for (int col = 0; col < columnCount; ++col) {
+            m_pinned[col] = table->Columns[col + m_offset].DisplayOrder < frozenColumns + m_offset;
+        }
+    }
+
+    // an entry under ImGui's own in the header's menu
+    void PinMenu(int columnCount) {
+        ImGuiTable* table = ImGui::GetCurrentTable();
+        if (!(table->Flags & ImGuiTableFlags_ScrollX) || !table->IsContextPopupOpen) return;
+        const int column = table->ContextPopupColumn - m_offset;
+        if (column < 0 || column >= columnCount || !ImGui::TableBeginContextMenuPopup(table)) return;
+        const bool pinned = Pinned(column);
+        // with every column pinned there would be nothing left to scroll
+        const bool room = pinned || std::count(m_pinned.begin(), m_pinned.end(), false) > 1;
+        ImGui::Separator();
+        if (ImGui::MenuItem(pinned ? "Unpin column" : "Pin column", nullptr, false, room)) PinColumn(column, !pinned);
+        ImGui::EndPopup();
+    }
+
     // ---- saved views ----
 
     void ViewsChanged() {
@@ -1719,7 +1777,7 @@ private:
             const GridColumn& column = columns[index - m_offset];
             const bool fixed = shown.Flags & ImGuiTableColumnFlags_WidthFixed;
             view.columns.push_back({column.header, fixed ? std::max(shown.WidthRequest, 0.0f) : 0.0f,
-                                    !shown.IsUserEnabledNextFrame, column.total});
+                                    !shown.IsUserEnabledNextFrame, column.total, order - m_offset < frozenColumns});
         }
         std::lock_guard<std::mutex> lock(m_stateMutex);
         view.text = m_filter;
@@ -1746,7 +1804,7 @@ private:
         };
 
         std::vector<bool> placed(columnCount); // headers can repeat
-        int order = m_offset;
+        int order = m_offset, pinned = 0;
         for (const SavedView::Column& saved : view.columns) {
             const int col = find(saved.name, &placed);
             if (col < 0) continue;
@@ -1762,7 +1820,9 @@ private:
                 shown.AutoFitQueue = 0; // or a column still being fitted would take it back
             }
             columns[col].total = saved.total;
+            if (saved.pinned) ++pinned; // saved left to right, so these came first
         }
+        frozenColumns = pinned;
 
         std::vector<GridSort> sorts;
         for (const SavedView::Sort& saved : view.sorts) {
@@ -2068,9 +2128,9 @@ private:
     void BeginCells(const GridView& view, int columnCount) {
         const ImGuiTable* table = ImGui::GetCurrentTable();
         m_shownColumns.clear();
-        for (int order = m_offset; order < columnCount + m_offset; ++order) {
+        for (int order = 0; order < columnCount + m_offset; ++order) {
             const int column = table->DisplayOrderToIndex[order];
-            if (table->Columns[column].IsEnabled) m_shownColumns.push_back(column - m_offset);
+            if (column >= m_offset && table->Columns[column].IsEnabled) m_shownColumns.push_back(column - m_offset);
         }
         m_slots.assign(static_cast<std::size_t>(columnCount), 0);
         for (int slot = 0; slot < static_cast<int>(m_shownColumns.size()); ++slot) {
@@ -2176,10 +2236,10 @@ private:
                 // or the right edge of the frozen columns
                 float left = rowNumbers ? std::max(clip.Min.x, table->Columns[0].MaxX) : clip.Min.x;
                 const int slot = Slot(column);
-                for (int i = 0; i < std::min(frozenColumns, slot); ++i) {
+                for (int i = 0; i < slot && Pinned(m_shownColumns[i]); ++i) {
                     left = std::max(left, table->Columns[m_shownColumns[i] + m_offset].MaxX);
                 }
-                if (slot >= frozenColumns && bounds.MinX < left) {
+                if (!Pinned(column) && bounds.MinX < left) {
                     ImGui::SetScrollX(ImGui::GetScrollX() + (bounds.MinX - left));
                 } else if (bounds.MaxX > clip.Max.x) {
                     ImGui::SetScrollX(ImGui::GetScrollX() + (bounds.MaxX - clip.Max.x));
@@ -3134,6 +3194,8 @@ private:
 
     std::vector<SavedView> m_views;
     std::optional<std::string> m_viewToSave, m_viewToApply;
+    std::optional<std::pair<int, bool>> m_toPin; // column, and whether to
+    std::vector<bool> m_pinned;                  // by column, as last drawn
     char m_viewName[64] = "";
 
     // last members: their threads are joined before anything they read is destroyed

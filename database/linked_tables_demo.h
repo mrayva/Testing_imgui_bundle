@@ -29,6 +29,7 @@ public:
             table->EnableFilter(true);
             table->EnableCellSelection(true);
             table->ShowRowNumbers(true);
+            table->EnableHorizontalScroll(); // and so columns can be pinned
         }
         m_orders.AddColumn("Order", 90.0f);
         m_orders.AddColumn("Customer", 110.0f);
