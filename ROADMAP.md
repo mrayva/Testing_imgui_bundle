@@ -25,7 +25,7 @@ server-side sort, filter and paging, links, footer hook, themes.
 | | Per-column filters: text, number range, pick from values (done) | TanStack, Tabulator, RevoGrid | Medium |
 | | Flash cells that change in live data (done) | our own | Small |
 | 3. Layout | Saved views: filters, sorts, layout (done) | Tabulator, ui-grid-egui | Small to medium |
-| | Grouped headers, pinning a column from its menu (pinning done) | TanStack, RevoGrid | Medium |
+| | Grouped headers, pinning a column from its menu (done) | TanStack, RevoGrid | Medium |
 | 4. Only if needed | Row grouping with subtotals, tree rows | many | Large |
 
 Step 1 is one design: edits, added and removed rows go into one record that Save, Reject, undo

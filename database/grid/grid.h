@@ -46,6 +46,8 @@ struct GridColumn {
     std::string linkTo = {};
     // shown under the column, over the rows that pass the filter. also set from the menu
     Total total = Total::None;
+    // a name over the header, shared by the columns beside it that have the same one
+    std::string group;
 };
 
 
@@ -443,6 +445,13 @@ public:
         return column >= 0 && column < static_cast<int>(m_pinned.size()) && m_pinned[column];
     }
 
+    // a label of the group row: the columns it is over, and where it was drawn
+    struct HeaderGroup {
+        std::vector<int> columns; // left to right
+        float min = 0.0f, max = 0.0f; // the part of them on screen
+    };
+    const std::vector<HeaderGroup>& HeaderGroups() const { return m_groups; }
+
     // what hooks.save would be given. UI thread
     const ChangeLog& Changes() const { return m_changes; }
     bool Saving() const { return m_saving != nullptr; } // until a Render() after done
@@ -574,6 +583,17 @@ public:
 
         const float footerHeight =
             footer ? ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2 : 0.0f;
+        // the group row is drawn over the table once the columns are laid out
+        bool grouped = false;
+        for (int col = 0; col < columnCount; ++col) grouped = grouped || !columns[col].group.empty();
+        const float groupHeight =
+            grouped ? ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2 : 0.0f;
+        m_groups.clear();
+        if (grouped && columnCount > 0) {
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+            ImGui::Dummy(ImVec2(0.0f, groupHeight));
+            ImGui::PopStyleVar();
+        }
         if (columnCount == 0 ||
             !ImGui::BeginTable(tableId, columnCount + m_offset, flags, ImVec2(0.0f, footer ? -footerHeight : 0.0f))) {
             return;
@@ -731,11 +751,17 @@ public:
                 }
             }
         }
+        if (grouped) {
+            const ImGuiTable* table = ImGui::GetCurrentTable();
+            bounds = table->OuterRect;
+            ReadGroups(*table, columnCount);
+        }
         ImGui::EndTable();
         // only now is its size known, for a table without a scroll area of its own
         m_tableRect = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         DrawDialogs(tableId, *view);
         DrawColumnFilter(tableId);
+        if (grouped) DrawGroups(bounds, groupHeight); // before the footer moves the cursor
         if (footer) {
             DrawFooter(*base->source, cells, bounds, footerHeight);
         }
@@ -1299,6 +1325,56 @@ private:
             }
         }
         ImGui::EndDisabled();
+    }
+
+    // one label for each run of shown columns of a group. a run ends at the pinned
+    // edge as well, past which the columns scroll on their own
+    void ReadGroups(const ImGuiTable& table, int columnCount) {
+        bool open = false; // the last label can take the next column
+        for (int order = 0; order < table.ColumnsCount; ++order) {
+            const int index = table.DisplayOrderToIndex[order];
+            const int column = index - m_offset;
+            if (order == table.FreezeColumnsRequest) open = false;
+            if (column < 0 || column >= columnCount || !table.Columns[index].IsEnabled) continue;
+            const std::string& group = columns[column].group;
+            if (group.empty()) {
+                open = false;
+                continue;
+            }
+            if (!open || columns[m_groups.back().columns.front()].group != group) {
+                m_groups.push_back({{}, std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest()});
+                open = true;
+            }
+            HeaderGroup& label = m_groups.back();
+            label.columns.push_back(column);
+            const ImRect& clip = table.Columns[index].ClipRect;
+            if (clip.Min.x < clip.Max.x) { // scrolled out of sight otherwise
+                label.min = std::min(label.min, clip.Min.x);
+                label.max = std::max(label.max, clip.Max.x);
+            }
+        }
+    }
+
+    void DrawGroups(const ImRect& table, float height) {
+        const ImVec2 min(table.Min.x, table.Min.y - height);
+        const ImVec2 max(table.Max.x, table.Min.y);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_TableHeaderBg));
+        const ImU32 border = ImGui::GetColorU32(ImGuiCol_TableBorderLight);
+        const float padding = ImGui::GetStyle().CellPadding.x;
+        for (const HeaderGroup& label : m_groups) {
+            if (label.min >= label.max) continue;
+            draw->AddLine({label.min, min.y}, {label.min, max.y}, border);
+            draw->AddLine({label.max, min.y}, {label.max, max.y}, border);
+            const std::string& text = columns[label.columns.front()].group;
+            const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+            // centred on what shows of it, so it is there however far that is scrolled
+            const float left = std::max(label.min + padding, (label.min + label.max - size.x) * 0.5f);
+            const float right = label.max - padding;
+            if (left >= right) continue;
+            ImGui::RenderTextEllipsis(draw, {left, min.y + ImGui::GetStyle().CellPadding.y}, {right, max.y}, right,
+                                      text.c_str(), nullptr, &size);
+        }
     }
 
     struct FooterCell {
@@ -3194,6 +3270,7 @@ private:
 
     std::vector<SavedView> m_views;
     std::optional<std::string> m_viewToSave, m_viewToApply;
+    std::vector<HeaderGroup> m_groups;           // as last drawn
     std::optional<std::pair<int, bool>> m_toPin; // column, and whether to
     std::vector<bool> m_pinned;                  // by column, as last drawn
     char m_viewName[64] = "";

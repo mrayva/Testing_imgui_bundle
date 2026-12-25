@@ -1309,6 +1309,72 @@ int pinning() {
     return 0;
 }
 
+int headerGroups() {
+    Harness h(6);
+    h.grid.flags = ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
+                   ImGuiTableFlags_Hideable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY;
+    h.frames(3);
+    const auto table = [] {
+        ImGuiTable* found = nullptr;
+        for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+            ImGuiTable* t = GImGui->Tables.TryGetMapData(i);
+            if (t && t->LastFrameActive == ImGui::GetFrameCount()) found = t;
+        }
+        return found;
+    };
+    const auto labels = [&] { // the columns under each, as "12 3 "
+        std::string out;
+        for (const auto& group : h.grid.HeaderGroups()) {
+            for (const int column : group.columns) out += std::to_string(column);
+            out += " ";
+        }
+        return out;
+    };
+    CHECK(h.grid.HeaderGroups().empty());
+    const float top = table()->OuterRect.Min.y, bottom = table()->OuterRect.Max.y;
+
+    h.grid.columns[1].group = h.grid.columns[2].group = "who";
+    h.grid.columns[3].group = "when";
+    h.frames(3);
+    CHECK(labels() == "12 3 ");
+    // a row of its own above the table, which gives up that much
+    const float height = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2;
+    CHECK(table()->OuterRect.Min.y == top + height && table()->OuterRect.Max.y == bottom);
+    CHECK(h.grid.HeaderGroups()[0].min == table()->Columns[1].ClipRect.Min.x);
+    CHECK(h.grid.HeaderGroups()[0].max == table()->Columns[2].ClipRect.Max.x);
+
+    ImGui::TableSetColumnDisplayOrder(table(), 0, 1); // dragged into the middle: two labels
+    h.frames(3);
+    CHECK(labels() == "1 2 3 ");
+    ImGui::TableSetColumnDisplayOrder(table(), 0, 0);
+    table()->Columns[2].IsUserEnabledNextFrame = false;
+    h.frames(3);
+    CHECK(labels() == "1 3 ");
+    table()->Columns[2].IsUserEnabledNextFrame = true;
+    h.frames(3);
+
+    h.grid.PinColumn(1);
+    h.frames(3);
+    CHECK(labels() == "1 2 3 "); // split at the pinned edge
+
+    // scrolled: a label stays over what is left of its columns, or goes
+    h.grid.PinColumn(1, false);
+    h.frames(3);
+    ImGui::TableSetColumnDisplayOrder(table(), 0, 0); // unpinning left it behind 1
+    for (int i = 0; i < 4; ++i) table()->Columns[i].WidthRequest = 400.0f;
+    h.frames(3);
+    CHECK(labels() == "12 3 " && h.grid.HeaderGroups()[1].min >= h.grid.HeaderGroups()[1].max);
+    ImGui::SetScrollX(table()->InnerWindow, 700.0f);
+    h.frames(3);
+    const auto& who = h.grid.HeaderGroups()[0];
+    CHECK(who.min >= table()->InnerClipRect.Min.x && who.max <= table()->InnerClipRect.Max.x && who.min < who.max);
+
+    for (auto& column : h.grid.columns) column.group.clear();
+    h.frames(3);
+    CHECK(h.grid.HeaderGroups().empty() && table()->OuterRect.Min.y == top);
+    return 0;
+}
+
 int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -1332,6 +1398,7 @@ int main() {
     if (result == 0) result = fill();
     if (result == 0) result = savedViews();
     if (result == 0) result = pinning();
+    if (result == 0) result = headerGroups();
     ImGui::DestroyContext();
     return result;
 }
