@@ -465,6 +465,179 @@ int readOnlyWithoutCallback() {
     return 0;
 }
 
+// the record alone: what undoes together, and what drops out
+int changeLog() {
+    db::ChangeLog log;
+    log.Begin();
+    log.Set(1, 0, "b", false, "a");
+    log.Set(2, 0, "b", false, "a");
+    log.End();
+    CHECK(log.Count() == 2 && log.CanUndo());
+    log.Undo();
+    CHECK(log.Empty() && log.CanRedo());
+    log.Redo();
+    CHECK(log.Count() == 2);
+
+    log.Begin();
+    log.Set(1, 0, "c", false, "not asked"); // the first "was" stays
+    log.End();
+    CHECK(log.Find(1, 0)->value == "c" && log.Find(1, 0)->was == "a" && !log.CanRedo());
+    log.Begin();
+    log.Set(1, 0, "a", false); // back to what the data has
+    log.End();
+    CHECK(!log.Find(1, 0) && log.Count() == 1);
+    log.Begin();
+    log.Set(3, 0, "", true, "", false); // NULL is not the empty string
+    log.End();
+    CHECK(log.Find(3, 0)->null);
+
+    log.Begin();
+    const std::uint64_t added = log.Add({std::nullopt, "x"});
+    log.End();
+    CHECK(db::ChangeLog::IsNew(added));
+    log.Begin();
+    log.Set(added, 0, "y", false);
+    log.Remove(2); // its edit is not saved, but comes back with it
+    log.End();
+    CHECK(log.Set().edits.size() == 1 && log.Set().removed == std::vector<std::uint64_t>{2});
+    CHECK(log.Set().added.size() == 1 && log.Set().added[0][0] == "y" && log.Count() == 3);
+    log.Begin();
+    log.Set(2, 0, "z", false, "a"); // no editing what is being deleted
+    log.End();
+    CHECK(log.Find(2, 0)->value == "b");
+
+    log.Discard();
+    CHECK(log.Empty());
+    log.Undo(); // discarding is a step like any other
+    CHECK(log.Count() == 3 && (*log.Added(added))[0] == "y" && log.IsRemoved(2));
+    log.Clear();
+    CHECK(log.Empty() && !log.CanUndo() && !log.CanRedo());
+
+    for (int i = 0; i < 150; ++i) {
+        log.Begin();
+        log.Set(1, 0, std::to_string(i), false, "a");
+        log.End();
+    }
+    for (int i = 0; i < 150; ++i) log.Undo();
+    CHECK(log.Find(1, 0)->value == "49"); // only so many steps are kept
+    return 0;
+}
+
+// changes wait in the grid until saved
+int pending() {
+    Harness h;
+    std::vector<db::GridChangeSet> saved;
+    h.grid.hooks.save = [&](const db::GridChangeSet& set) {
+        if (!h.refuse.empty()) return h.refuse;
+        saved.push_back(set);
+        return std::string();
+    };
+    h.frames(2);
+    const ImVec2 name2 = h.at.at({2, 1}); // a changed cell is no longer the owner's to draw
+    const ImVec2 name3 = h.at.at({3, 1});
+
+    h.clickAt(name2);
+    h.type("mine");
+    h.key(ImGuiKey_Enter);
+    CHECK(h.applied.empty() && h.value(2, 1) == "n2"); // nothing written
+    CHECK(h.grid.Changes().Count() == 1 && h.grid.Changes().Find(2, 1)->value == "mine");
+    CHECK(h.grid.Changes().Find(2, 1)->was == "n2");
+    CHECK(!h.at.count({2, 1}) && h.at.count({2, 0}));
+    h.clickAt(name2);
+    h.key(ImGuiKey_C, ImGuiMod_Ctrl); // what is shown is what is copied
+    CHECK(std::string(ImGui::GetClipboardText()) == "mine");
+
+    h.key(ImGuiKey_Z, ImGuiMod_Ctrl);
+    CHECK(h.grid.Changes().Empty() && h.at.count({2, 1}));
+    h.key(ImGuiKey_Y, ImGuiMod_Ctrl);
+    CHECK(h.grid.Changes().Count() == 1);
+
+    // a paste is one step
+    h.clickAt(name3);
+    h.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    ImGui::SetClipboardText("both");
+    h.key(ImGuiKey_V, ImGuiMod_Ctrl);
+    CHECK(h.grid.Changes().Count() == 3);
+    h.key(ImGuiKey_Z, ImGuiMod_Ctrl);
+    CHECK(h.grid.Changes().Count() == 1);
+
+    // the data changes under a change: it stays, and says what it was made from
+    for (Record& r : h.data) {
+        if (r.id == 2) r.cells[1] = "theirs";
+    }
+    h.publish();
+    h.frames(2);
+    CHECK(h.grid.Changes().Find(2, 1)->was == "n2" && h.grid.Changes().Find(2, 1)->value == "mine");
+
+    // sorting moves the row and its change together
+    const db::GridSort down{0, false};
+    h.grid.SetSort(&down, 1);
+    h.frames(2);
+    h.clickAt({name3.x, h.at.at({2, 0}).y}); // row 2 is now where row 4 was
+    h.key(ImGuiKey_C, ImGuiMod_Ctrl);
+    CHECK(h.grid.selection.Contains(2) && std::string(ImGui::GetClipboardText()) == "mine");
+    h.grid.SetSort(nullptr, 0);
+    h.frames(2);
+
+    // an added row shows whatever the filter, and takes the cursor
+    h.grid.AddValueFilter({1, "n5", false, "n5"});
+    h.grid.AddRow();
+    h.frames(3);
+    CHECK(h.grid.selection.Size == 1 && h.grid.selection.Contains(db::ChangeLog::kNewRow | 1));
+    h.type("fresh"); // in its first writable column
+    h.key(ImGuiKey_Enter);
+    h.grid.ClearValueFilters();
+    h.frames(2);
+    CHECK(h.grid.Changes().Set().added.size() == 1);
+    CHECK(h.grid.Changes().Set().added[0][1] == "fresh" && !h.grid.Changes().Set().added[0][0]);
+
+    // duplicate and delete from the menu; keys are not copied
+    const ImVec2 name4 = h.at.at({4, 1});
+    const auto menu = [&](int line) {
+        h.clickAt(name4, 1);
+        const ImGuiWindow* window = h.popup();
+        if (!window) return false;
+        const float height = ImGui::GetTextLineHeight();
+        h.clickAt({window->Pos.x + 20, window->Pos.y + db::Grid::kMenuPadding +
+                                           line * (height + db::Grid::kMenuSpacing) +
+                                           2 * (db::Grid::kMenuSpacing + 1) + height / 2 - 2});
+        return true;
+    };
+    CHECK(menu(7)); // duplicate
+    CHECK(h.grid.Changes().Set().added.size() == 2);
+    CHECK(h.grid.Changes().Set().added[1][1] == "n4" && !h.grid.Changes().Set().added[1][0]);
+    CHECK(menu(8)); // delete
+    CHECK(h.grid.Changes().IsRemoved(4) && h.value(4, 1) == "n4");
+    h.clickAt(name4);
+    h.key(ImGuiKey_Enter);
+    CHECK(!h.grid.Editing()); // not a row on its way out
+    CHECK(menu(8)); // restore
+    CHECK(!h.grid.Changes().IsRemoved(4));
+    CHECK(menu(8));
+
+    h.refuse = "no connection";
+    const std::size_t waiting = h.grid.Changes().Count();
+    h.grid.Save();
+    h.frames(2);
+    CHECK(saved.empty() && h.grid.Changes().Count() == waiting);
+    h.refuse.clear();
+    h.grid.Save();
+    h.frames(2);
+    CHECK(saved.size() == 1 && h.grid.Changes().Empty() && !h.grid.Changes().CanUndo());
+    CHECK(saved[0].edits.size() == 1 && saved[0].edits[0].rowId == 2 && saved[0].edits[0].was == "n2");
+    CHECK(saved[0].added.size() == 2 && saved[0].removed == std::vector<std::uint64_t>{4});
+
+    // however many cells, nothing to confirm: it can be undone
+    Harness many(150);
+    many.grid.hooks.save = [](const db::GridChangeSet&) { return std::string(); };
+    many.frames(2);
+    many.click(1, 1);
+    many.key(ImGuiKey_A, ImGuiMod_Ctrl);
+    many.key(ImGuiKey_Delete);
+    CHECK(many.grid.Changes().Count() > db::Grid::kConfirmAbove);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -481,6 +654,8 @@ int main() {
     if (result == 0) result = dateAndTime();
     if (result == 0) result = scrolling();
     if (result == 0) result = readOnlyWithoutCallback();
+    if (result == 0) result = changeLog();
+    if (result == 0) result = pending();
     ImGui::DestroyContext();
     return result;
 }

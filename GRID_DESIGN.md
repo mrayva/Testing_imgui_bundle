@@ -303,6 +303,20 @@ come from ImGui's style, so light and dark both work; `Grid::colors` (`SetColors
 for instance with an application theme's roles. Context menus have DearSQL's padding and
 spacing. Not done: `imshell` itself (a whole app shell) and its icons, which need an icon font.
 
+## Pending changes
+
+With `hooks.save` (`SetSaveCallback()`) nothing is written as it is typed. `ChangeLog`
+(`database/grid/changes.h`) keeps changed cells, added rows and rows marked for deletion, by row
+id; the grid draws them over the data (`ChangedSource`) and offers Save, Discard, Undo and Redo
+(Ctrl+Z, Ctrl+Y) with Add, Duplicate, Delete, Restore and Revert in the cell menu. One user action
+is one step, 100 steps are kept, and Discard is a step too. A save passes each edit with the value
+it was made from, so the owner can refuse to overwrite someone else's; a cell that changed
+underneath is shown in the conflict colour.
+
+Limits: sorting, filtering and the totals hook use the data, not the pending values; added rows
+sit at the end of every page and are always shown; `save` answers at once, so a database write
+must be handed to the owner's worker and its failure is not reported back into the grid.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

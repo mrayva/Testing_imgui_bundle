@@ -6,9 +6,11 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "imgui_internal.h"
 
 #include "../sorted_rows.h"
+#include "changes.h"
 #include "editing.h"
 #include "grid_source.h"
 #include "selection.h"
@@ -65,6 +68,7 @@ struct GridColors {
     ImU32 editing, conflict;  // behind the cell being edited; conflict: it changed underneath
     ImU32 warning;            // why a change did not happen
     ImU32 link;               // linked values and their header marks
+    ImU32 changed, added, removed; // behind what is waiting to be saved
 
     // from the style as it is now, light or dark
     static GridColors FromStyle() {
@@ -76,7 +80,10 @@ struct GridColors {
                 ImGui::GetColorU32(ImGuiCol_Header),
                 (warning & ~IM_COL32_A_MASK) | (100u << IM_COL32_A_SHIFT),
                 warning,
-                ImGui::GetColorU32(ImGuiCol_TextLink)};
+                ImGui::GetColorU32(ImGuiCol_TextLink),
+                IM_COL32(230, 180, 40, 70),
+                IM_COL32(60, 190, 90, 60),
+                IM_COL32(220, 70, 60, 80)};
     }
 };
 
@@ -99,11 +106,18 @@ struct GridView {
     std::vector<ValueFilter> values;    // and each of these
     std::uint64_t filterGeneration = 0; // moves when filter or values do
     std::uint64_t sortGeneration = 0;
+    int added = 0; // rows at the end that are not in the data yet: shown whatever the filter
 
     int rows() const { return source ? source->RowCount() : 0; }
-    int size() const { return shown ? static_cast<int>(shown->size()) : rows(); }
-    int Position(int displayIndex) const { return shown ? (*shown)[displayIndex] : displayIndex; }
-    int Row(int position) const { return order ? (*order)[position] : position; }
+    int size() const { return shown ? static_cast<int>(shown->size()) + added : rows(); }
+    int Position(int displayIndex) const {
+        if (!shown) return displayIndex;
+        const int matched = static_cast<int>(shown->size());
+        return displayIndex < matched ? (*shown)[displayIndex] : rows() - added + (displayIndex - matched);
+    }
+    int Row(int position) const {
+        return order && position < static_cast<int>(order->size()) ? (*order)[position] : position;
+    }
 };
 
 /**
@@ -136,6 +150,11 @@ public:
         // the UI thread, so it must not block
         std::function<std::string(const std::vector<CellEdit>&)> edit;
         std::function<std::string(const std::vector<std::uint64_t>&)> removeRows;
+        // set it (instead of edit and removeRows) and changes wait, marked, until the
+        // user saves them all, with undo and redo meanwhile. rows are told apart by
+        // RowId, which must stay with a row across data sets. returns why nothing was
+        // saved, or nothing; then publish the new data. on the UI thread
+        std::function<std::string(const GridChangeSet&)> save;
         std::function<void(const CellLink&)> follow;
         // set it and the grid stops sorting and filtering: it says what is wanted and
         // shows whatever SetSource() then brings, in that order. called on the thread
@@ -151,6 +170,8 @@ public:
     bool selectionEnabled = false;
     bool cellSelection = false; // with selectionEnabled: cells and ranges, not whole rows
     bool cellMenu = true;       // with selectionEnabled: copy and filter on right click
+    bool addRows = true;        // with hooks.save: rows can be added and duplicated
+    bool deleteRows = true;     // and marked for deletion
     bool rowNumbers = false;    // a frozen first column; clicking a number selects the row
     int frozenColumns = 0;
     int frozenRows = 1;
@@ -327,6 +348,24 @@ public:
 
     bool Editing() const { return m_editor.Active(); }
 
+    // what hooks.save would be given. UI thread
+    const ChangeLog& Changes() const { return m_changes; }
+    void DiscardChanges() { m_changes.Discard(); }
+    void Undo() { m_changes.Undo(); }
+    void Redo() { m_changes.Redo(); }
+    // an empty row at the end, and the cursor on it
+    void AddRow() {
+        if (!hooks.save || !addRows) return;
+        m_changes.Begin();
+        m_goTo = m_changes.Add(ChangeLog::Values(columns.size()));
+        m_changes.End();
+    }
+    void Save() {
+        if (!hooks.save || m_changes.Empty()) return;
+        m_notice = hooks.save(m_changes.Set());
+        if (m_notice.empty()) m_changes.Clear();
+    }
+
     // true while the worker is building a view
     bool Busy() const { return m_worker.Busy(); }
 
@@ -360,12 +399,13 @@ public:
         }
         if (overrun) GoToPage(std::numeric_limits<int>::max());
 
-        const std::shared_ptr<const GridView> view = View();
-        const int size = view->size();
+        const std::shared_ptr<const GridView> base = View();
+        std::shared_ptr<const GridView> view = Shown(base);
+        int size = view->size();
 
         const bool paged = PageSize() > 0;
         if (paged) {
-            Pager(tableId, size);
+            Pager(tableId, size - view->added);
         } else if (selectionEnabled && selection.Size > 0) {
             ImGui::Text("%d rows (%d selected)", size, selection.Size);
         } else {
@@ -380,6 +420,12 @@ public:
         if (hooks.status) {
             hooks.status();
         }
+        if (hooks.save) {
+            ChangeBar(tableId);
+            view = Shown(base); // as the buttons left it
+            size = view->size();
+        }
+        m_base = base->source.get();
         if (!m_notice.empty()) {
             ImGui::PushID(tableId);
             if (ImGui::SmallButton("x##notice")) m_notice.clear();
@@ -396,7 +442,7 @@ public:
             ImGui::TextDisabled("(first %d of %d columns)", columnCount, static_cast<int>(columns.size()));
         }
         // the footer is drawn under the scrolling area, so it stays put
-        const bool footer = hooks.footer && view->source;
+        const bool footer = hooks.footer && base->source;
         const float footerHeight =
             footer ? ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2 : 0.0f;
         if (columnCount == 0 ||
@@ -432,6 +478,27 @@ public:
         const bool cellMode = selectionEnabled && cellSelection;
         if (cellMode) {
             BeginCells(*view, columnCount);
+        }
+        if (m_goTo) { // a row just added: it is in this view, near the end
+            for (int idx = size - 1; idx >= 0; --idx) {
+                if (IdAt(*view, idx) != m_goTo) continue;
+                if (cellMode && !m_shownColumns.empty()) {
+                    int column = m_shownColumns.front();
+                    for (const int c : m_shownColumns) {
+                        if (CanEdit(c)) {
+                            column = c;
+                            break;
+                        }
+                    }
+                    MoveTo(*view, idx, column, false);
+                    m_scrollToCursor = true;
+                    m_hasKeyboard = true;
+                } else {
+                    scrollToRow = idx;
+                }
+                break;
+            }
+            m_goTo = 0;
         }
 
         ImGuiMultiSelectIO* multiSelect = nullptr;
@@ -523,12 +590,157 @@ public:
         m_tableRect = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         DrawDialogs(tableId, *view);
         if (footer) {
-            DrawFooter(*view->source, cells, bounds, footerHeight);
+            DrawFooter(*base->source, cells, bounds, footerHeight);
         }
     }
 
 private:
+    // the data's view with the waiting changes over it
+    std::shared_ptr<const GridView> Shown(const std::shared_ptr<const GridView>& base) {
+        if (m_changes.Empty() || !base->source) return base;
+        if (base != m_shownBase || m_changes.Revision() != m_shownRevision) {
+            auto next = std::make_shared<GridView>(*base);
+            next->source = std::make_shared<const ChangedSource>(base->source, m_changes);
+            next->added = next->source->RowCount() - base->source->RowCount();
+            m_shownBase = base;
+            m_shownRevision = m_changes.Revision();
+            m_shown = std::move(next);
+        }
+        return m_shown;
+    }
+
+    void ChangeBar(const char* tableId) {
+        ImGui::PushID(tableId);
+        const auto button = [](const char* label, bool enabled) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!enabled);
+            const bool clicked = ImGui::SmallButton(label);
+            ImGui::EndDisabled();
+            return clicked;
+        };
+        if (addRows && button("Add row", true)) AddRow();
+        const bool waiting = !m_changes.Empty();
+        if (waiting || m_changes.CanUndo() || m_changes.CanRedo()) {
+            ImGui::SameLine();
+            ImGui::Text("| %zu unsaved", m_changes.Count());
+            if (button("Save", waiting)) Save();
+            if (button("Discard", waiting)) DiscardChanges();
+            if (button("Undo", m_changes.CanUndo())) Undo();
+            if (button("Redo", m_changes.CanRedo())) Redo();
+        }
+        ImGui::PopID();
+    }
+
+    // new values for cells, as one step. the data's values are noted as they are first changed
+    void Record(const std::vector<CellEdit>& edits) {
+        std::set<std::uint64_t> wanted;
+        for (const CellEdit& edit : edits) {
+            if (!ChangeLog::IsNew(edit.rowId) && !m_changes.Find(edit.rowId, edit.column)) wanted.insert(edit.rowId);
+        }
+        const std::shared_ptr<const GridView> view = View();
+        std::map<std::uint64_t, int> rows;
+        for (int row = 0; row < view->rows() && rows.size() < wanted.size(); ++row) {
+            const std::uint64_t id = view->source->RowId(row);
+            if (wanted.count(id)) rows.emplace(id, row);
+        }
+        std::string scratch;
+        m_changes.Begin();
+        for (const CellEdit& edit : edits) {
+            std::string was;
+            bool wasNull = false;
+            if (const auto it = rows.find(edit.rowId); it != rows.end()) {
+                wasNull = view->source->IsNull(it->second, edit.column);
+                if (!wasNull) was = view->source->Value(it->second, edit.column, scratch);
+            } else if (wanted.count(edit.rowId)) {
+                continue; // the row has gone
+            }
+            m_changes.Set(edit.rowId, edit.column, edit.value, edit.null, std::move(was), wasNull);
+        }
+        m_changes.End();
+    }
+
+    // what a menu asked for, done once the rows are drawn
+    enum class RowAction { None, Add, Duplicate, Delete, Restore, Revert };
+
+    void RunAction(const GridView& view) {
+        const RowAction action = std::exchange(m_action, RowAction::None);
+        if (action == RowAction::None) return;
+        if (action == RowAction::Add) {
+            AddRow();
+            return;
+        }
+        if (action == RowAction::Revert) {
+            if (!HasRange()) return;
+            const int top = std::min(m_anchor.row, m_cursor.row), bottom = std::max(m_anchor.row, m_cursor.row);
+            const int a = Slot(m_anchor.column), b = Slot(m_cursor.column);
+            m_changes.Begin();
+            for (int idx = top; idx <= bottom && idx < view.size(); ++idx) {
+                for (int slot = std::min(a, b); slot <= std::max(a, b); ++slot) {
+                    m_changes.Revert(IdAt(view, idx), m_shownColumns[slot]);
+                }
+            }
+            m_changes.End();
+            return;
+        }
+        // copies are made of what is there before any row is added
+        std::vector<ChangeLog::Values> copies;
+        std::vector<std::uint64_t> ids;
+        std::string scratch;
+        for (int idx = 0; idx < view.size(); ++idx) {
+            const int row = view.Row(view.Position(idx));
+            const std::uint64_t id = view.source->RowId(row);
+            if (!selection.Contains(id)) continue;
+            ids.push_back(id);
+            if (action != RowAction::Duplicate) continue;
+            ChangeLog::Values values(columns.size());
+            for (int col = 0; col < static_cast<int>(columns.size()) && col < kMaxColumns; ++col) {
+                // a read only value is the source's to give, a key above all
+                if (!columns[col].readOnly && !view.source->IsNull(row, col)) {
+                    values[col] = std::string(view.source->Value(row, col, scratch));
+                }
+            }
+            copies.push_back(std::move(values));
+        }
+        m_changes.Begin();
+        for (ChangeLog::Values& values : copies) m_goTo = m_changes.Add(std::move(values));
+        if (action == RowAction::Delete) {
+            for (const std::uint64_t id : ids) m_changes.Remove(id);
+        } else if (action == RowAction::Restore) {
+            for (const std::uint64_t id : ids) m_changes.Restore(id);
+        }
+        m_changes.End();
+    }
+
+    void ChangeMenuItems(const GridSource& source, int row) {
+        ImGui::Separator();
+        if (cellSelection && HasRange()) {
+            bool changed = false;
+            const int top = std::min(m_anchor.row, m_cursor.row), bottom = std::max(m_anchor.row, m_cursor.row);
+            const int a = Slot(m_anchor.column), b = Slot(m_cursor.column);
+            const std::shared_ptr<const GridView> view = Shown(View());
+            for (int idx = top; idx <= bottom && idx < view->size() && !changed; ++idx) {
+                for (int slot = std::min(a, b); slot <= std::max(a, b); ++slot) {
+                    changed = changed || m_changes.Find(IdAt(*view, idx), m_shownColumns[slot]);
+                }
+            }
+            if (ImGui::MenuItem("Revert", nullptr, false, changed)) m_action = RowAction::Revert;
+        }
+        const std::string count = std::to_string(selection.Size) + " row(s)";
+        if (addRows) {
+            if (ImGui::MenuItem("Add row")) m_action = RowAction::Add;
+            if (selection.Size > 0 && ImGui::MenuItem(("Duplicate " + count).c_str())) m_action = RowAction::Duplicate;
+        }
+        if (deleteRows && selection.Size > 0) {
+            if (m_changes.IsRemoved(source.RowId(row))) {
+                if (ImGui::MenuItem(("Restore " + count).c_str())) m_action = RowAction::Restore;
+            } else if (ImGui::MenuItem(("Delete " + count).c_str())) {
+                m_action = RowAction::Delete;
+            }
+        }
+    }
+
     struct FooterCell {
+
         int column;
         float textX, clipMin, clipMax;
     };
@@ -558,8 +770,14 @@ private:
         const int row = view.Row(position);
 
         ImGui::TableNextRow();
-        if (hooks.rowColor) {
-            if (const ImU32 color = hooks.rowColor(source, row, position)) {
+        const std::uint64_t id = m_changes.Empty() ? 0 : source.RowId(row);
+        const bool isNew = row >= view.rows() - view.added;
+        const bool removed = id && m_changes.IsRemoved(id);
+        if (isNew || removed) {
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, removed ? m_colors.removed : m_colors.added);
+        } else if (hooks.rowColor) {
+            if (const ImU32 color = hooks.rowColor(*m_base, row, position)) {
+
                 ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, color);
             }
         }
@@ -576,7 +794,12 @@ private:
             if (cellMode) {
                 NumberSelectable(view, idx);
             }
-            ImGui::TextDisabled("%lld", static_cast<long long>(view.offset + idx + 1));
+            if (isNew) {
+                ImGui::TextDisabled("+");
+            } else {
+                ImGui::TextDisabled("%lld", static_cast<long long>(view.offset + idx + 1));
+            }
+
         }
         for (int col = 0; col < columnCount; ++col) {
             // columns scrolled out of view or hidden cost nothing
@@ -590,10 +813,17 @@ private:
                 continue;
             }
             ImU32 background = 0;
-            if (hooks.cellColor) {
-                if ((background = hooks.cellColor(source, row, position, col))) {
-                    ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, background);
-                }
+            const CellChange* change = id ? m_changes.Find(id, col) : nullptr;
+            bool stale = false; // the data changed under the user's change
+            if (change && !removed) {
+                stale = m_base->IsNull(row, col) != change->wasNull ||
+                        (!change->wasNull && m_base->Value(row, col, m_scratch) != change->was);
+                background = stale ? m_colors.conflict : m_colors.changed;
+            } else if (hooks.cellColor && !isNew && !removed) {
+                background = hooks.cellColor(*m_base, row, position, col);
+            }
+            if (background) {
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, background);
             }
             if (needSelectable) { // in the first cell on screen; it spans the row
                 needSelectable = false;
@@ -605,22 +835,31 @@ private:
             if (cellMode) {
                 CellInput(view, idx, row, position, col, rowChosen, background);
             }
+            if (removed) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             if (edited) {
                 DrawEditor(view, idx);
             } else if (source.IsNull(row, col)) {
                 ImGui::TextDisabled("NULL");
 
-            } else if (hooks.drawCell && hooks.drawCell(source, row, col)) {
+            } else if (hooks.drawCell && !change && !isNew && !removed && hooks.drawCell(*m_base, row, col)) {
             } else if (columns[col].boolean && ReadBool(source.Value(row, col, m_scratch))) {
                 BoolCell(source, row, col, textTop);
             } else {
                 const std::string_view text = source.Text(row, col, m_scratch);
                 const std::string_view line = CellLine(text);
-                const bool linked = !columns[col].linkTo.empty();
+                const bool linked = !columns[col].linkTo.empty() && !removed;
                 if (linked) ImGui::PushStyleColor(ImGuiCol_Text, m_colors.link);
                 ImGui::TextUnformatted(line.data(), line.data() + line.size());
                 if (linked) ImGui::PopStyleColor();
                 if (line.size() < text.size() || text.size() > 50) whole = text; // or cut off by the column
+            }
+            if (removed) ImGui::PopStyleColor();
+            if (stale && !edited && Under(ImGui::GetCurrentTable()->Columns[col + m_offset], textTop)) {
+                const std::string now = m_base->IsNull(row, col)
+                                            ? "NULL"
+                                            : std::string(CellLine(m_base->Value(row, col, m_scratch)));
+                ImGui::SetTooltip("Changed by someone else since you edited it. Now: %s", now.c_str());
+                whole = {};
             }
             bool onArrow = false;
             if (!edited && CanFollow(source, row, col)) {
@@ -649,7 +888,7 @@ private:
         const float side = ImGui::GetTextLineHeight();
         const ImVec2 min(ImMax(bounds.WorkMinX, IM_TRUNC((bounds.WorkMinX + bounds.WorkMaxX - side) * 0.5f)), textTop);
         const ImVec2 max(min.x + side, min.y + side);
-        const bool editable = CanEdit(column);
+        const bool editable = CanEdit(column) && !(!m_changes.Empty() && m_changes.IsRemoved(source.RowId(row)));
         const bool hovered = editable && m_mouseOnTable && ImGui::IsMouseHoveringRect(min, max);
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(min, max, ImGui::GetColorU32(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg));
@@ -774,7 +1013,7 @@ private:
                 CellMenuItems(source, row, column >= 0 ? column : m_menuColumn);
                 if (hooks.rowMenu) ImGui::Separator();
             }
-            if (hooks.rowMenu) hooks.rowMenu(source, row, position);
+            if (hooks.rowMenu && !ChangeLog::IsNew(source.RowId(row))) hooks.rowMenu(*m_base, row, position);
             if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
             ImGui::PopStyleVar();
             ImGui::EndPopup();
@@ -797,7 +1036,9 @@ private:
             }
             ImGui::SetClipboardText(csv.c_str());
         }
-        if (ImGui::MenuItem("Filter by value", nullptr, false, cell)) {
+        // a value not saved yet is not in the data to filter by
+        const bool saved = cell && !ChangeLog::IsNew(source.RowId(row)) && !m_changes.Find(source.RowId(row), column);
+        if (ImGui::MenuItem("Filter by value", nullptr, false, saved)) {
             ValueFilter filter{column, {}, source.IsNull(row, column), "NULL"};
             if (!filter.null) {
                 filter.label = source.Text(row, column, scratch);
@@ -809,7 +1050,7 @@ private:
             const std::string label = "Go to " + columns[column].linkTo;
             if (ImGui::MenuItem(label.c_str())) Follow(source, row, column);
         }
-        if (cellSelection && hooks.edit) {
+        if (cellSelection && (hooks.edit || hooks.save)) {
             ImGui::Separator();
             if (ImGui::MenuItem("Edit", "Enter", false, CanEdit(column))) m_startEdit = true;
             bool nullable = false;
@@ -820,7 +1061,9 @@ private:
                 m_nullRequested = true;
             }
         }
-        if (hooks.removeRows && selectionEnabled && selection.Size > 0) {
+        if (hooks.save) {
+            if (selectionEnabled) ChangeMenuItems(source, row);
+        } else if (hooks.removeRows && selectionEnabled && selection.Size > 0) {
             const std::string label = "Delete " + std::to_string(selection.Size) + " row(s)";
             if (ImGui::MenuItem(label.c_str())) m_removeRequested = true;
         }
@@ -863,7 +1106,7 @@ private:
 
     // follows the cursor, and the data under it, reading only when one of them moved
     void Inspect() {
-        const std::shared_ptr<const GridView> view = View();
+        const std::shared_ptr<const GridView> view = Shown(View());
         Inspected& at = m_inspected;
         const bool moved = !at.Dirty() && HasRange() && (m_cursor.id != at.rowId || m_cursor.column != at.column);
         if (moved) {
@@ -929,7 +1172,7 @@ private:
             return;
         }
 
-        const bool editable = CanEdit(at.column);
+        const bool editable = CanEdit(at.column) && !m_changes.IsRemoved(at.rowId);
         // a choice is made at once; there is nothing to apply
         const auto choose = [&](const std::string& value) { Request({{at.rowId, at.column, value, false}}); };
         const std::optional<bool> boolean = column.boolean && !at.isNull ? ReadBool(at.current) : std::nullopt;
@@ -979,7 +1222,7 @@ private:
                     at.buffer = at.original = at.current;
                     at.wasNull = at.isNull;
                     ++at.version;
-                } else if (apply && hooks.edit) {
+                } else if (apply && (hooks.edit || hooks.save)) {
                     Request({{at.rowId, at.column, at.buffer, false}});
                     if (m_notice.empty()) { // refused text stays, to be corrected
                         at.original = at.current = at.buffer;
@@ -1297,9 +1540,17 @@ private:
         if (keys && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) {
             Copy(view);
         }
-        if (cellSelection && keys && hooks.edit) {
+        if (cellSelection && keys && (hooks.edit || hooks.save)) {
             HandleEditKeys(view);
         }
+        if (keys && hooks.save) {
+            if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) Undo();
+            if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) ||
+                ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z)) {
+                Redo();
+            }
+        }
+        RunAction(view);
         if (m_nullRequested) {
             m_nullRequested = false;
             if (HasRange()) Request(SelectedEdits(view, true));
@@ -1425,7 +1676,7 @@ private:
     // ---- editing ----
 
     bool CanEdit(int column) const {
-        return selectionEnabled && cellSelection && hooks.edit && column >= 0 &&
+        return selectionEnabled && cellSelection && (hooks.edit || hooks.save) && column >= 0 &&
                column < static_cast<int>(columns.size()) && !columns[column].readOnly;
     }
 
@@ -1433,6 +1684,7 @@ private:
     void StartEdit(const GridView& view, const std::string* typed) {
         if (!HasRange() || !CanEdit(m_cursor.column) || m_cursor.row >= view.size()) return;
         const int row = view.Row(view.Position(m_cursor.row));
+        if (!m_changes.Empty() && m_changes.IsRemoved(view.source->RowId(row))) return;
         const GridColumn& column = columns[m_cursor.column];
         std::string scratch;
         const bool null = view.source->IsNull(row, m_cursor.column);
@@ -1545,7 +1797,7 @@ private:
     // large changes are confirmed first
     void Request(std::vector<CellEdit> edits) {
         if (edits.empty()) return;
-        if (edits.size() > kConfirmAbove) {
+        if (edits.size() > kConfirmAbove && !hooks.save) {
             m_pendingEdits = std::move(edits);
         } else {
             Apply(edits);
@@ -1553,7 +1805,11 @@ private:
     }
 
     void Apply(const std::vector<CellEdit>& edits) {
-        if (hooks.edit) m_notice = hooks.edit(edits);
+        if (hooks.save) {
+            Record(edits);
+        } else if (hooks.edit) {
+            m_notice = hooks.edit(edits);
+        }
     }
 
     // where the edited row is now; without it the edit cannot go on
@@ -1952,6 +2208,12 @@ private:
     std::vector<std::uint64_t> m_pendingRemoval;
     std::string m_notice; // why the last change did not happen
     std::string m_lastBlockCopy;
+    ChangeLog m_changes;
+    std::shared_ptr<const GridView> m_shownBase, m_shown; // the data's view, and with changes over it
+    std::uint64_t m_shownRevision = 0;
+    const GridSource* m_base = nullptr; // this frame's data, for the owner's hooks
+    std::uint64_t m_goTo = 0;           // id of a row just added
+    RowAction m_action = RowAction::None;
 
     // last member: its thread is joined before anything it reads is destroyed
     Resorter m_worker;
