@@ -390,6 +390,19 @@ the totals footer is below it. A group split by dragging a column into it gets a
 as does one that reaches across the pinned edge. A label stays centred on what is on screen of its
 columns. One level only.
 
+## Row groups
+
+With `grouping` set, the header's menu groups the rows by a column (`GroupBy` in code). The view
+gets the rows that pass the filter arranged group after group, keeping their sort order within
+each, and leaves out collapsed groups; totals and CSV still take every row. A group's line is not
+a row: it is drawn between them, so selection, keys, fill and copy go on working on row numbers
+with no gaps. The line shows the value, the count and the group's totals, under their columns or,
+where the words cover a column, after the words. One level, one column, and not for server
+queries. Folding follows the value, so it stays when new data arrives. Saved views keep the column.
+
+Grouping is done on the worker: 1M rows took under 40 ms, and an ungrouped or grouped grid draws
+at the same cost.
+
 ## To decide
 
 1. **How big?** Targets above assume 1M rows. ImGui scrolls with 32-bit floats, so far

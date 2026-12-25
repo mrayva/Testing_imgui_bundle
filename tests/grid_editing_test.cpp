@@ -1375,6 +1375,158 @@ int headerGroups() {
     return 0;
 }
 
+int rowGroups() {
+    Harness h(9);
+    h.grid.grouping = true;
+    h.grid.rowNumbers = true; // its header cell is one more thing an ID could collide with
+    h.grid.savedViews = true;
+    h.grid.flags = ImGuiTableFlags_Resizable | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable |
+                   ImGuiTableFlags_SortTristate;
+    for (int i = 0; i < 9; ++i) h.data[i].cells[2] = i % 3 == 0 ? "red" : i % 3 == 1 ? "green" : "blue";
+    h.data[8].cells[2].reset();
+    h.grid.columns[0].total = db::Total::Sum;
+    h.grid.columns[1].total = db::Total::Count;
+    h.publish();
+    h.frames(3);
+    const auto ids = [&] { // the rows shown, group after group
+        std::string out;
+        const auto view = h.grid.View();
+        for (int i = 0; i < view->size(); ++i) {
+            out += std::to_string(view->source->RowId(view->Row(view->Position(i))));
+        }
+        return out;
+    };
+    const auto names = [&] {
+        std::string out;
+        const auto view = h.grid.View();
+        if (view->groups) {
+            for (const auto& g : *view->groups) {
+                out += (g.null ? "-" : g.value) + ":" + std::to_string(g.count) + (g.collapsed ? "* " : " ");
+            }
+        }
+        return out;
+    };
+
+    h.grid.GroupBy(2);
+    h.frames(3);
+    CHECK(names() == "-:1 blue:2 green:3 red:3 " && ids() == "936258147" && h.grid.GroupedBy() == 2);
+    CHECK(h.grid.View()->total() == 9);
+    CHECK(h.grid.GroupTotalText(1, 0) == "Sum 9" && h.grid.GroupTotalText(3, 0) == "Sum 12");
+    CHECK(h.grid.GroupTotalText(2, 1) == "Count 3");
+    CHECK(h.grid.FooterText(0) == "Sum 45");
+    // a line over each group, the rows after their own
+    CHECK(h.at.at({9, 1}).y < h.at.at({3, 1}).y);
+    const float row = h.at.at({6, 1}).y - h.at.at({3, 1}).y;
+    CHECK(h.at.at({2, 1}).y - h.at.at({6, 1}).y == 2 * row);
+
+    // selection and the keyboard go over the lines as if they were not there
+    h.click(6, 1);
+    h.key(ImGuiKey_DownArrow);
+    CHECK(h.grid.selection.Size == 1 && h.grid.selection.Contains(2));
+    h.key(ImGuiKey_DownArrow, ImGuiMod_Shift);
+    CHECK(h.grid.selection.Size == 2 && h.grid.selection.Contains(5));
+
+    // a click on a line folds its group; totals and CSV still have the rows
+    const ImVec2 blue{h.at.at({3, 1}).x, h.at.at({3, 1}).y - row};
+    h.clickAt(blue);
+    CHECK(names() == "-:1 blue:2* green:3 red:3 " && ids() == "9258147");
+    CHECK(h.grid.View()->size() == 7 && h.grid.View()->total() == 9);
+    CHECK(h.grid.FooterText(0) == "Sum 45" && h.grid.GroupTotalText(1, 0) == "Sum 9");
+    CHECK(std::ranges::count(h.grid.Csv(), '\n') == 10);
+    // as with a filter, the block shrinks to the cursor, which stays on its row
+    CHECK(h.grid.selection.Size == 1 && h.grid.selection.Contains(5));
+    h.clickAt(blue);
+    CHECK(ids() == "936258147");
+
+    // nothing under the mouse is submitted twice: ImGui would put a warning over it
+    const float first = h.at.at({9, 1}).y - row;
+    for (const ImVec2 over : {blue, h.at.at({3, 1}), ImVec2(30.0f, first), ImVec2(blue.x, first), ImVec2(30.0f, blue.y)}) {
+        h.io().AddMousePosEvent(over.x, over.y);
+        h.frames(4);
+        CHECK(GImGui->HoveredIdPreviousFrameItemCount <= 1);
+    }
+
+    h.grid.CollapseGroups(true);
+    h.frames(3);
+    CHECK(h.grid.View()->size() == 0 && h.grid.View()->total() == 9 && h.at.empty());
+    h.grid.ToggleGroup("green");
+    h.frames(3);
+    CHECK(ids() == "258");
+    h.publish(); // folds stay with new data
+    h.frames(3);
+    CHECK(ids() == "258");
+    h.grid.CollapseGroups(false);
+    h.frames(3);
+
+    // sorting orders the rows within groups, and the groups when it is by their column
+    const db::GridSort down{0, false};
+    h.grid.SetSort(&down, 1);
+    h.frames(3);
+    CHECK(ids() == "963852741");
+    const db::GridSort back{2, false};
+    h.grid.SetSort(&back, 1);
+    h.frames(3);
+    CHECK(names() == "red:3 green:3 blue:2 -:1 ");
+    h.grid.SetSort(nullptr, 0);
+    h.grid.AddValueFilter(db::ValueFilter::Range(0, "4", "9")); // and filtering first
+    h.frames(3);
+    CHECK(names() == "-:1 blue:1 green:2 red:2 " && h.grid.View()->total() == 6);
+    CHECK(h.grid.GroupTotalText(3, 0) == "Sum 11");
+    h.grid.ClearValueFilters();
+    h.frames(3);
+
+    // a row added is under a line of its own at the end
+    h.grid.hooks.edit = nullptr;
+    h.grid.hooks.save = [](const db::GridChangeSet&, db::SaveDone) {};
+    h.grid.AddRow();
+    h.frames(4);
+    CHECK(h.grid.View()->size() == 9);
+    h.grid.DiscardChanges();
+    h.frames(3);
+
+    // a view keeps the grouping
+    h.grid.SaveView("by choice");
+    h.frames(2);
+    CHECK(h.grid.Views()[0].groupBy == "choice");
+    CHECK(db::ReadViews(db::WriteViews(h.grid.Views())) == h.grid.Views());
+    h.grid.GroupBy(-1);
+    h.frames(3);
+    CHECK(!h.grid.View()->groups && ids() == "123456789");
+    h.grid.ApplyView("by choice");
+    h.frames(3);
+    CHECK(h.grid.GroupedBy() == 2 && names() == "-:1 blue:2 green:3 red:3 ");
+
+    // whole rows selected, ImGui's way: folding is not a click on empty space
+    Harness rows(9);
+    rows.grid.cellSelection = false;
+    rows.grid.grouping = true;
+    for (int i = 0; i < 9; ++i) rows.data[i].cells[2] = i < 5 ? "a" : "b";
+    rows.publish();
+    rows.grid.GroupBy(2);
+    rows.frames(3);
+    rows.click(7, 1);
+    CHECK(rows.grid.selection.Size == 1 && rows.grid.selection.Contains(7));
+    rows.clickAt({rows.at.at({1, 1}).x, rows.at.at({1, 1}).y - (rows.at.at({2, 1}).y - rows.at.at({1, 1}).y)});
+    CHECK(rows.grid.View()->size() == 4);
+    CHECK(rows.grid.selection.Size == 1 && rows.grid.selection.Contains(7));
+    rows.click(8, 1);
+    CHECK(rows.grid.selection.Size == 1 && rows.grid.selection.Contains(8));
+
+    // many rows: grouped on the worker, and every line reachable
+    Harness big(50000);
+    big.grid.grouping = true;
+    for (int i = 0; i < 50000; ++i) big.data[i].cells[2] = "g" + std::to_string(i % 100);
+    big.publish();
+    big.grid.GroupBy(2);
+    while (big.grid.Busy()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    big.frames(3);
+    CHECK(big.grid.View()->groups && big.grid.View()->groups->size() == 100);
+    big.grid.scrollToRow = 49999;
+    big.frames(4);
+    CHECK(big.at.count({big.grid.View()->source->RowId(big.grid.View()->Row(big.grid.View()->Position(49999))), 1}));
+    return 0;
+}
+
 int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -1399,6 +1551,7 @@ int main() {
     if (result == 0) result = savedViews();
     if (result == 0) result = pinning();
     if (result == 0) result = headerGroups();
+    if (result == 0) result = rowGroups();
     ImGui::DestroyContext();
     return result;
 }

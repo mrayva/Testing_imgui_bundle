@@ -79,6 +79,7 @@ public:
         m_serverCustomers.AddColumn("City", 120.0f);
         m_serverCustomers.Column(1).group = m_serverCustomers.Column(2).group = "Details";
         m_orders.Column(1).group = m_orders.Column(2).group = "Details";
+        m_orders.EnableGrouping();
         m_serverCustomers.SetQueryCallback([this](const GridQuery& query) { Answer(query); });
         m_serverCustomers.SetPageSize(25); // asks for the first page
     }
