@@ -1375,6 +1375,54 @@ int headerGroups() {
     return 0;
 }
 
+// what was drawn last at a point, over everything in the frame
+ImU32 topColor(ImVec2 point) {
+    ImU32 color = 0;
+    for (const ImDrawList* list : ImGui::GetDrawData()->CmdLists) {
+        for (const ImDrawCmd& cmd : list->CmdBuffer) {
+            if (point.x < cmd.ClipRect.x || point.x >= cmd.ClipRect.z || point.y < cmd.ClipRect.y ||
+                point.y >= cmd.ClipRect.w) {
+                continue;
+            }
+            for (unsigned int i = 0; i + 3 <= cmd.ElemCount; i += 3) {
+                const ImDrawVert* v[3];
+                for (int k = 0; k < 3; ++k) {
+                    v[k] = &list->VtxBuffer[cmd.VtxOffset + list->IdxBuffer[cmd.IdxOffset + i + k]];
+                }
+                if (ImTriangleContainsPoint(v[0]->pos, v[1]->pos, v[2]->pos, point)) color = v[0]->col;
+            }
+        }
+    }
+    return color;
+}
+
+// a group's words cross a narrow first column: its border must not cross them
+int groupLabelOverBorders() {
+    Harness h(6);
+    h.grid.grouping = true;
+    h.grid.flags |= ImGuiTableFlags_Borders;
+    h.grid.columns[0].width = 24.0f;
+    h.publish();
+    h.grid.GroupBy(2);
+    h.frames(3);
+    const ImGuiTable* table = nullptr;
+    for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+        const ImGuiTable* candidate = GImGui->Tables.TryGetMapData(i);
+        if (candidate && candidate->LastFrameActive == GImGui->FrameCount) table = candidate;
+    }
+    CHECK(table);
+    // where the border after the first column is, just above the words of the first group's line
+    const float border = table->Columns[0].MaxX;
+    const float rowTop = h.at.at({1, 0}).y - 5.0f;
+    const float pitch = h.at.at({2, 0}).y - h.at.at({1, 0}).y;
+    const ImU32 onRow = topColor({border + 0.5f, rowTop + 1.0f});
+    const ImU32 onLine = topColor({border + 0.5f, rowTop - pitch + 1.0f});
+    const ImU32 beside = topColor({border + 6.0f, rowTop - pitch + 1.0f});
+    CHECK(onRow != topColor({border + 6.0f, rowTop + 1.0f})); // the border is there on a row
+    CHECK(onLine == beside && (onLine >> IM_COL32_A_SHIFT) == 0xff); // and patched over on the line
+    return 0;
+}
+
 int rowGroups() {
     Harness h(9);
     h.grid.grouping = true;
@@ -1673,6 +1721,7 @@ int main() {
     if (result == 0) result = pinning();
     if (result == 0) result = headerGroups();
     if (result == 0) result = rowGroups();
+    if (result == 0) result = groupLabelOverBorders();
     if (result == 0) result = treeRows();
     ImGui::DestroyContext();
     return result;

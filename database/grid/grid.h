@@ -905,7 +905,9 @@ public:
             bounds = table->OuterRect;
             ReadGroups(*table, columnCount);
         }
+        ImGuiWindow* rowsWindow = ImGui::GetCurrentTable()->InnerWindow;
         ImGui::EndTable();
+        DrawGroupLabels(*rowsWindow->DrawList);
         // only now is its size known, for a table without a scroll area of its own
         m_tableRect = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         DrawDialogs(tableId, *view);
@@ -2038,13 +2040,58 @@ private:
         }
     };
 
+    struct GroupLabel {
+        ImRect clip, patch; // patch: what it covers of the borders
+        float top = 0.0f, right = 0.0f;
+        ImU32 fill = 0;
+        ImGuiDir arrow = ImGuiDir_None;
+        std::string words;
+    };
+
+    // the header's colour, lighter, over what the window is
+    static ImU32 GroupLineColor() {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const auto over = [](ImVec4 under, const ImVec4& top, float alpha) {
+            under.x += (top.x - under.x) * alpha;
+            under.y += (top.y - under.y) * alpha;
+            under.z += (top.z - under.z) * alpha;
+            return under;
+        };
+        const ImVec4& child = style.Colors[ImGuiCol_ChildBg];
+        ImVec4 color = over(style.Colors[ImGuiCol_WindowBg], child, child.w);
+        const ImVec4& header = style.Colors[ImGuiCol_TableHeaderBg];
+        color = over(color, header, header.w * 0.6f);
+        color.w = 1.0f;
+        return ImGui::ColorConvertFloat4ToU32(color);
+    }
+
+    // ImGui draws column borders as the table ends, over everything in its rows
+    void DrawGroupLabels(ImDrawList& draw) {
+        const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+        const float height = ImGui::GetTextLineHeight();
+        for (const GroupLabel& label : m_groupLabels) {
+            draw.PushClipRect(label.clip.Min, label.clip.Max);
+            draw.AddRectFilled(label.patch.Min, label.patch.Max, label.fill);
+            if (label.arrow != ImGuiDir_None) {
+                ImGui::RenderArrow(&draw, {label.patch.Min.x, label.top}, ink, label.arrow, 0.7f);
+            }
+            draw.PushClipRect({label.patch.Min.x, label.patch.Min.y}, {label.right, label.patch.Max.y}, true);
+            draw.AddText({label.patch.Min.x + height, label.top}, ink, label.words.c_str());
+            draw.PopClipRect();
+            draw.PopClipRect();
+        }
+        m_groupLabels.clear();
+    }
+
     // a group's line: what it is of and how many, then its totals under their columns.
     // those of columns the words cover are added to the words. a click folds it
     void GroupLine(const GridView& view, int header, int columnCount) {
         const bool isNew = !view.groups || header >= static_cast<int>(view.groups->size());
         const RowGroup* group = isNew ? nullptr : &(*view.groups)[header];
         ImGui::TableNextRow();
-        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, ImGui::GetColorU32(ImGuiCol_TableHeaderBg, 0.6f));
+        // opaque, so that the words drawn after the table can be backed by the same colour
+        const ImU32 fill = GroupLineColor();
+        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, fill);
         const ImGuiTable* table = ImGui::GetCurrentTable();
         const float height = ImGui::GetTextLineHeight();
 
@@ -2056,6 +2103,7 @@ private:
         }
 
         float top = 0.0f, left = 0.0f, end = 0.0f;
+        float clipTop = 0.0f, clipBottom = 0.0f; // the rows' area, under what is frozen
         bool placed = false;
         std::vector<std::pair<int, std::string>> under; // totals drawn in their own column
         for (int order = 0; order < table->ColumnsCount; ++order) {
@@ -2068,6 +2116,8 @@ private:
                 ImGui::TableSetColumnIndex(index);
                 top = ImGui::GetCursorScreenPos().y;
                 ImGui::Dummy(ImVec2(0.0f, height)); // as high as a row, which the clipper counts on
+                clipTop = ImGui::GetCurrentWindow()->ClipRect.Min.y;
+                clipBottom = ImGui::GetCurrentWindow()->ClipRect.Max.y;
                 // words stay in view when the columns scroll sideways
                 left = std::max(bounds.WorkMinX, table->InnerClipRect.Min.x + ImGui::GetStyle().CellPadding.x);
                 end = left + height + ImGui::CalcTextSize(words.c_str()).x;
@@ -2100,14 +2150,17 @@ private:
             ToggleGroup(group->value, group->null);
         }
         if (hovered || held) m_cellClicked = true; // not a press on empty space
-        ImDrawList* draw = ImGui::GetWindowDrawList();
-        const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
-        if (group) {
-            ImGui::RenderArrow(draw, {left, top}, ink, group->collapsed ? ImGuiDir_Right : ImGuiDir_Down, 0.7f);
-        }
-        draw->PushClipRect({left, line.Min.y}, {std::max(left, right), line.Max.y}, true);
-        draw->AddText({left + height, top}, ink, words.c_str());
-        draw->PopClipRect();
+        // the words are drawn after the table, over its column borders
+        GroupLabel label;
+        label.clip = ImRect(table->InnerClipRect.Min.x, clipTop, table->InnerClipRect.Max.x, clipBottom);
+        // inside the lines above and below the row, which stay
+        label.patch = ImRect(left, line.Min.y + 1.0f, std::min(end + padding, std::max(left, right)), line.Max.y - 1.0f);
+        label.top = top;
+        label.right = std::max(left, right);
+        label.fill = fill;
+        label.arrow = group ? (group->collapsed ? ImGuiDir_Right : ImGuiDir_Down) : ImGuiDir_None;
+        label.words = std::move(words);
+        m_groupLabels.push_back(std::move(label));
         ImGui::PopClipRect();
         ImGui::TablePopBackgroundChannel();
 
@@ -3846,6 +3899,7 @@ private:
     std::map<int, Tally> m_totals;
     std::map<int, std::vector<Tally>> m_groupTotals; // by column, then group
     std::shared_ptr<const std::vector<RowGroup>> m_groupTotalsOf;
+    std::vector<GroupLabel> m_groupLabels; // this frame's, for after the table
 
     std::unordered_map<std::pair<std::uint64_t, int>, Seen, CellHash> m_seen;
     std::shared_ptr<const GridSource> m_flashSource;
